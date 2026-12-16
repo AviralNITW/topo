@@ -6,7 +6,8 @@
 # Needs Python 3.10+ and, for the smoke test, Node with Playwright, installed once outside the repo:
 #   npm install --prefix ~/.topo-tools playwright
 #   ~/.topo-tools/node_modules/.bin/playwright install chromium-headless-shell
-# (or point NODE_PATH at another node_modules that has it).
+# (or point NODE_PATH at another node_modules that has it). Without that browser, the smoke test uses an
+# installed Chrome or Edge.
 set -u
 cd "$(dirname "$0")/.." || exit 1
 LOGS=$(mktemp -d)

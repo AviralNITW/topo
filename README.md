@@ -339,7 +339,8 @@ sh test/run.sh
 committed, and the browser smoke test. The smoke test needs Node and Playwright, installed once outside
 the repository: `npm install --prefix ~/.topo-tools playwright` and
 `~/.topo-tools/node_modules/.bin/playwright install chromium-headless-shell`, or point `NODE_PATH` at
-another install. Without it the smoke test is skipped.
+another install. Without Playwright's own browser it uses the Chrome or Edge installed on the machine;
+without Playwright or any of those, the smoke test is skipped.
 
 ## Layout
 

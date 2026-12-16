@@ -3,7 +3,8 @@
 //   --d3 serves a local copy of d3 in place of the CDN (for machines without internet access).
 //   TOPO_FPS_FLOOR (default 30) is the lowest desktop frame rate that passes; 0 logs the rate only, as
 //   continuous integration does, since a headless run with no screen is throttled.
-// needs: npm i -D playwright  (or a global Playwright install with NODE_PATH set)
+// needs: npm i -D playwright  (or a global Playwright install with NODE_PATH set), and Playwright's
+//   Chromium, or else Chrome or Edge installed on the machine
 const { chromium } = require('playwright');
 const fs = require('fs');
 const path = require('path');
@@ -20,13 +21,22 @@ fs.mkdirSync(out, { recursive: true });
 const LAUNCH_SKIP_CODE = 77;
 
 (async () => {
-  let browser;
-  try {
-    browser = await chromium.launch();
-  } catch (e) {
-    const firstLine = String((e && e.message) || e || '').split(/\r?\n/).find(l => l.trim()) || 'unknown error';
+  // Playwright's own Chromium first; when it is missing (never installed, or a cache cleanup removed it),
+  // the Chrome or Edge installed on the machine, so the check still runs without a download
+  let browser, firstError;
+  for (const channel of [undefined, 'chrome', 'msedge']) {
+    try {
+      browser = await chromium.launch(channel ? { channel } : {});
+      if (channel) console.log(`smoke: Playwright's Chromium is missing; using the installed ${channel === 'chrome' ? 'Chrome' : 'Edge'}`);
+      break;
+    } catch (e) {
+      firstError = firstError || e;
+    }
+  }
+  if (!browser) {
+    const firstLine = String((firstError && firstError.message) || firstError || '').split(/\r?\n/).find(l => l.trim()) || 'unknown error';
     const cmd = `node test/smoke.cjs ${page_} ${out}${d3i > -1 ? ` --d3 ${args[d3i + 1]}` : ''}`;
-    console.error(`smoke: could not start headless Chromium (${firstLine}); run outside the sandbox: ${cmd}`);
+    console.error(`smoke: could not start headless Chromium, nor an installed Chrome or Edge (${firstLine}); run outside the sandbox: ${cmd}`);
     process.exit(LAUNCH_SKIP_CODE);
   }
   let failed = false;
