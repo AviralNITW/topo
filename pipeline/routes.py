@@ -13,7 +13,10 @@ HandleFunc with Go 1.22 "METHOD /path" patterns, gorilla/mux .Methods(...) on th
 groups, and chi Route blocks and same-package Mount function calls (`r.Mount("/api", apiRouter())`;
 qualified calls like `admin.NewRouter()`, method calls like `h.Routes()`, and router variables
 are not followed); a Handle with no method on a path ending in / mounts another handler
-and isn't a route, Go Group variables are tracked per file by name, and
+and isn't a route, Go Group variables passed by name to a same-package function are
+followed by argument position for simple single-line calls and signatures. Qualified calls,
+nested argument expressions and multiline parameter lists are not followed. Empty method paths
+register the group's own route. In addition,
 Go test-helper packages, folders ending in "test", are skipped) and Django (path(), re_path() and
 url() in urlpatterns, following include() prefixes from the URLconfs that no other one includes).
 Paths come out as declared, with the router prefix; tests and vendor/ folders are skipped. Read the
@@ -45,6 +48,7 @@ JS_EXPORT = re.compile(r'\b(?:export\s+default|module\.exports\s*=)\s+([A-Za-z_$
 GO_GROUP = re.compile(r'\b(\w+)\s*:?=\s*(\w+)\.Group\(\s*["`]([^"`]*)["`]')
 GO_CHI_ROUTE = re.compile(r'\b(\w+)\.Route\(\s*["`]([^"`]*)["`]\s*,\s*func\(\s*(\w+)\b')
 GO_CHI_MOUNT = re.compile(r'\b(\w+)\.Mount\(\s*["`]([^"`]*)["`]\s*,\s*([A-Za-z_]\w*)\b(?!\.)(?:\(\))?')
+GO_CALL = re.compile(r'^\s*(\w+)\(([^()]*)\)')
 GO_FUNC = re.compile(r'^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)\s*\(')
 GO_HANDLE = re.compile(r'\b\w+\.(HandleFunc|Handle)\(\s*["`]([^"`]+)["`]')
 GO_WILDCARD = re.compile(r'\{(\w+)\.\.\.\}')
@@ -85,6 +89,7 @@ def _collect_go_parts(text, rel):
     func_rows = {}
     mounts = []
     groups = {}
+    origins = {}  # receiver name -> (folder, function, parameter position)
     route_stack = []  # [(brace_depth_after_open, inner_var, prefix)]
     depth = 0
     current_func = ""
@@ -94,11 +99,30 @@ def _collect_go_parts(text, rel):
             fm = GO_FUNC.match(code)
             if fm:
                 current_func = fm.group(1)
+                groups = {}
+                origins = {}
+                params, close, _ = code[fm.end():].partition(")")
+                if close and "(" not in params:
+                    for index, param in enumerate(params.split(",")):
+                        parts = param.split()
+                        if len(parts) >= 2:
+                            origins[parts[0]] = (folder, current_func, index)
         rows = func_rows.setdefault((folder, current_func), [])
         gm = GO_GROUP.search(code)
         if gm:
             var, parent, prefix = gm.groups()
             groups[var] = _join_path(groups.get(parent, ""), prefix)
+            if parent in origins:
+                origins[var] = origins[parent]
+            else:
+                origins.pop(var, None)
+        call = GO_CALL.match(code)
+        if call:
+            for index, arg in enumerate(call.group(2).split(",")):
+                name = arg.strip()
+                if name in groups:
+                    src = origins.get(name, (folder, current_func))
+                    mounts.append((src, (folder, call.group(1), index), groups[name]))
         rm = GO_CHI_ROUTE.search(code)
         if rm:
             parent, prefix, inner_var = rm.groups()
@@ -131,10 +155,14 @@ def _collect_go_parts(text, rel):
                 rows.extend((method, path, f"{rel}:{lineno}") for method in methods)
         for mm in GO_METHOD.finditer(code):
             var, method, path = mm.groups()
-            if not path.startswith("/"):
+            if path and not path.startswith("/"):
                 continue
             prefix = next((p for _, v, p in reversed(route_stack) if v == var), groups.get(var, ""))
-            rows.append((method.upper(), _join_path(prefix, path), f"{rel}:{lineno}"))
+            key = origins.get(var, (folder, current_func))
+            if not path and not prefix and var not in origins:
+                continue
+            target_rows = func_rows.setdefault(key, [])
+            target_rows.append((method.upper(), _join_path(prefix, path) if prefix or path else "", f"{rel}:{lineno}"))
         depth += code.count("{") - code.count("}")
         while route_stack and depth < route_stack[-1][0]:
             route_stack.pop()
@@ -151,6 +179,9 @@ def _resolve_go_mounts(func_rows, mounts):
     def prefixes_for(key, visiting=frozenset()):
         if key in memo:
             return memo[key]
+        # Parameters without a group argument inherit ordinary chi mounts.
+        if len(key) == 3 and key not in incoming:
+            return prefixes_for(key[:2], visiting)
         parents = incoming.get(key)
         if not parents:
             return [""]
@@ -170,6 +201,8 @@ def _resolve_go_mounts(func_rows, mounts):
 
     rows = []
     for func_key, frows in func_rows.items():
+        if len(func_key) == 3 and func_key not in incoming:
+            frows = [row for row in frows if row[1]]
         for prefix in prefixes_for(func_key):
             rows.extend((m, _join_path(prefix, path), loc) for m, path, loc in frows)
     return rows

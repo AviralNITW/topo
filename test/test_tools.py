@@ -329,10 +329,29 @@ class Tools(unittest.TestCase):
             "srv/servertest/fixture.go",
             'package servertest\nfunc New() { mux.HandleFunc("GET /feed.xml", feed) }\n',
         )
+        self.repo.write(
+            "srv/apis/base.go",
+            'package apis\nfunc register() {\n'
+            '\tapiGroup := pbRouter.Group("/api")\n'
+            '\tbindCollectionApi(app, apiGroup)\n}\n',
+        )
+        self.repo.write(
+            "srv/apis/collection.go",
+            'package apis\nfunc bindCollectionApi(app core.App, rg *router.RouterGroup[*core.RequestEvent]) {\n'
+            '\tsubGroup := rg.Group("/collections")\n'
+            '\tsubGroup.GET("", collectionsList)\n'
+            '\tsubGroup.GET("/{collection}", collectionView)\n'
+            '\tapp.GET("/health", health)\n}\n',
+        )
         out = os.path.join(self.t, "go-routes.json")
         r = tool("routes.py", self.repo.root, "srv", "--out", out)
         self.assertEqual(r.returncode, 0, r.stderr)
         rows = json.loads(Path(out).read_text(encoding="utf-8"))
+        self.assertEqual([row for row in rows if row[2].startswith("srv/apis/")], [
+            ["GET", "/api/collections", "srv/apis/collection.go:4"],
+            ["GET", "/api/collections/{collection}", "srv/apis/collection.go:5"],
+            ["GET", "/health", "srv/apis/collection.go:6"],
+        ])
         self.assertIn(["GET", "/health", "srv/nethttp.go:3"], rows)
         self.assertIn(["POST", "/webhooks", "srv/nethttp.go:4"], rows)
         self.assertIn(["GET", "/api/v1/orders", "srv/gin_echo.go:5"], rows)
