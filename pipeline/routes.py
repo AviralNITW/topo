@@ -20,7 +20,7 @@ register the group's own route. In addition,
 Go test-helper packages, folders ending in "test", are skipped) and Django (path(), re_path() and
 url() in urlpatterns, following include() prefixes from the URLconfs that no other one includes).
 Spring in Java and Kotlin uses literal class and method mappings and cites the method name.
-Laravel's app/Http/routes.php supplies literal Route calls outside prefixed groups.
+Laravel's routes/web.php, routes/api.php (prefixed with /api) and app/Http/routes.php supply literal Route calls outside prefixed groups.
 Paths come out as declared, with the router prefix; tests and vendor/ folders are skipped. Read the
 result: a route registered dynamically will not appear.
 
@@ -633,8 +633,8 @@ PHP_TOKEN = re.compile(
 LARAVEL_VERBS = {"get", "post", "put", "patch", "delete", "options", "any"}
 
 
-def _collect_laravel(text, rel):
-    """Literal Route calls in Laravel's app/Http/routes.php, including web middleware groups."""
+def _collect_laravel(text, rel, prefix=""):
+    """Literal Route calls in a Laravel routes file outside prefixed groups, optionally prefixed."""
     tokens = [m for m in PHP_TOKEN.finditer(text) if not m[0].startswith(("//", "#", "/*"))]
     parts = [m[0] for m in tokens]
     groups = []
@@ -661,7 +661,7 @@ def _collect_laravel(text, rel):
         if method not in LARAVEL_VERBS or path[0] not in "'\"" or "\\" in path or "$" in path:
             continue
         line = text.count("\n", 0, tokens[i].start()) + 1
-        yield method.upper(), _join_path("", path[1:-1]), f"{rel}:{line}"
+        yield method.upper(), _join_path(prefix, path[1:-1]), f"{rel}:{line}"
 
 
 def collect(checkout, folder="."):
@@ -696,9 +696,11 @@ def collect(checkout, folder="."):
     rows.extend(_collect_django(checkout, py))
     for f in sorted(walk(base, (".php",))):
         rel = os.path.relpath(f, checkout).replace(os.sep, "/")
-        if ("/" + rel).endswith("/app/Http/routes.php"):
+        tail = "/" + rel
+        if tail.endswith(("/app/Http/routes.php", "/routes/web.php", "/routes/api.php")):
+            prefix = "/api" if tail.endswith("/routes/api.php") else ""
             with open(f, encoding="utf-8", errors="replace") as stream:
-                rows.extend(_collect_laravel(stream.read(), rel))
+                rows.extend(_collect_laravel(stream.read(), rel, prefix))
     rows.extend(_collect_express(checkout, sorted(walk(base, (".js", ".mjs", ".ts")))))
     for f in sorted(walk(base, (".java", ".kt"))):
         with open(f, encoding="utf-8", errors="replace") as stream:

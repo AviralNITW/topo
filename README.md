@@ -285,8 +285,9 @@ paths, keeps variables such as `{id}` and cites the method name. It skips comput
 It follows imports within the same Go module using the nearest `go.mod`, skipping `vendor/`
 and `_test.go` files.
 
-For Laravel applications using `app/Http/routes.php`, `routes.py` reads literal paths on direct
-`Route` calls inside and outside middleware groups. It skips computed paths and prefixed groups.
+For Laravel applications using `routes/web.php`, `routes/api.php` (prefixed with `/api`) or
+`app/Http/routes.php`, `routes.py` reads literal paths on direct `Route` calls inside and outside
+middleware groups. It skips computed paths and prefixed groups.
 
 To keep a map current, `drift.py` lists the boxes whose cited lines changed since the mapped commit,
 grouped by area, so only those agents run again, and the features they build when the map has a

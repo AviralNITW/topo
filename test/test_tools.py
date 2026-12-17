@@ -202,6 +202,45 @@ Route::patch('task/{id}', 'TaskController@update');
             ["GET", "/", path + ":3"], ["POST", "/task", path + ":4"],
             ["DELETE", "/task/{id}", path + ":6"], ["PATCH", "/task/{id}", path + ":19"]])
 
+    def test_routes_laravel_web_and_api_files(self):
+        self.repo.write("routes/web.php", '''<?php
+use App\\Http\\Controllers\\HomeController;
+use App\\Http\\Controllers\\TaskController;
+use Illuminate\\Support\\Facades\\Route;
+
+Route::get('/', [HomeController::class, 'index']);
+Route::middleware(['auth'])->group(function () {
+    Route::post('/tasks', [TaskController::class, 'store']);
+});
+Route::prefix('admin')->group(function () {
+    Route::get('/hidden', [HomeController::class, 'index']);
+});
+''')
+        self.repo.write("routes/api.php", '''<?php
+use App\\Http\\Controllers\\TaskController;
+use Illuminate\\Http\\Request;
+use Illuminate\\Support\\Facades\\Route;
+
+Route::get('/user', fn (Request $request) => $request->user());
+Route::middleware('auth:sanctum')->group(function () {
+    Route::delete('/tasks/{task}', [TaskController::class, 'destroy']);
+});
+Route::group(['prefix' => 'v2'], function () {
+    Route::get('/hidden', [TaskController::class, 'index']);
+});
+''')
+        self.repo.write("vendor/laravel/routes/api.php", "<?php Route::get('/vendor', fn () => null);")
+        self.repo.commit()
+        out = os.path.join(self.t, "laravel_web_api.json")
+        r = tool("routes.py", self.repo.root, ".", "--out", out)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertCountEqual(json.loads(Path(out).read_text(encoding="utf-8")), [
+            ["GET", "/", "routes/web.php:6"],
+            ["POST", "/tasks", "routes/web.php:8"],
+            ["GET", "/api/user", "routes/api.php:6"],
+            ["DELETE", "/api/tasks/{task}", "routes/api.php:8"],
+        ])
+
     def test_routes_with_router_prefixes(self):
         self.repo.write("api/main.py", "from fastapi import FastAPI\napp = FastAPI()\n"
                         "app.include_router(items.router, prefix='/v1')\n@app.get('/health')\ndef h(): ...\n")
