@@ -237,6 +237,7 @@ use App\\Http\\Controllers\\TaskController;
 use Illuminate\\Http\\Request;
 use Illuminate\\Support\\Facades\\Route;
 
+Route::get('/', fn () => ['ok' => true]);
 Route::get('/user', fn (Request $request) => $request->user());
 Route::middleware('auth:sanctum')->group(function () {
     Route::delete('/tasks/{task}', [TaskController::class, 'destroy']);
@@ -253,8 +254,9 @@ Route::group(['prefix' => 'v2'], function () {
         self.assertCountEqual(json.loads(Path(out).read_text(encoding="utf-8")), [
             ["GET", "/", "routes/web.php:6"],
             ["POST", "/tasks", "routes/web.php:8"],
-            ["GET", "/api/user", "routes/api.php:6"],
-            ["DELETE", "/api/tasks/{task}", "routes/api.php:8"],
+            ["GET", "/api", "routes/api.php:6"],
+            ["GET", "/api/user", "routes/api.php:7"],
+            ["DELETE", "/api/tasks/{task}", "routes/api.php:9"],
         ])
 
     def test_routes_with_router_prefixes(self):

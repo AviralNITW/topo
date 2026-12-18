@@ -677,7 +677,10 @@ def _collect_laravel(text, rel, prefix=""):
         if method not in LARAVEL_VERBS or path[0] not in "'\"" or "\\" in path or "$" in path:
             continue
         line = line_of(tokens[i].start())
-        yield method.upper(), _join_path(prefix, path[1:-1]), f"{rel}:{line}"
+        joined = _join_path(prefix, path[1:-1])
+        if joined != "/":
+            joined = joined.rstrip("/") or "/"
+        yield method.upper(), joined, f"{rel}:{line}"
 
 
 def collect(checkout, folder="."):
