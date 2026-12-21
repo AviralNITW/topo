@@ -422,6 +422,12 @@ button.tag:hover, button.tag[aria-pressed="true"] { border-color: var(--accent);
 @media (max-width: 1500px) { .bar:has(#btn-changes:not([hidden])) .stat.mid { display: none; } }
 @media (max-width: 1400px) { .bar:has(#btn-changes:not([hidden])) .stats { display: none; } }
 @media (max-width: 1100px) { .bar:has(#btn-changes:not([hidden])) .btn .lbl-wide { display: none; } }
+/* beside a view switch those tools need more room: the icons lose their labels a little sooner, then the switch takes its short names */
+@media (max-width: 1000px) { .bar:has(.views:not([hidden])):has(#btn-features:not([hidden])) .btn .lbl-wide { display: none; } }
+@media (max-width: 800px) {
+  .bar:has(:is(#btn-features, #btn-changes):not([hidden])) .views .l { display: none; }
+  .bar:has(:is(#btn-features, #btn-changes):not([hidden])) .views .s { display: inline; }
+}
 /* ---------- changes: what a code change touches (filled) and what depends on that (outlined) ---------- */
 .cg-key { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 13px; }
 .cg-key span { display: inline-flex; align-items: center; gap: 7px; }

@@ -422,8 +422,11 @@ const LAUNCH_SKIP_CODE = 77;
       data.changes = { map: 'smoke', summary: '', repositories: [{ repository: 'smoke', compared_with: 'main', from: '0123456789ab', to: 'the files on disk' }],
         files: [], touched: [{ id: hit.id, name: hit.name, change: 'removed or renamed', used_by: direct, files: ['src/<a>.py'], still_named_in: ['src/b.py'] }], affected: [...dep.values()],
         new_files: [{ path: 'src/<img src=x onerror=boom()>.py', would_sit_in: { id: hit.parent } }], not_on_map: ['README.md'] };
-      const file = path.resolve(out, 'changes.html');
-      fs.writeFileSync(file, html.slice(0, at) + JSON.stringify(data).replace(/<\//g, '<\\/') + html.slice(end));
+      const write = (name, d) => { const f = path.resolve(out, name); fs.writeFileSync(f, html.slice(0, at) + JSON.stringify(d).replace(/<\//g, '<\\/') + html.slice(end)); return f; };
+      const file = write('changes.html', data);
+      // the same page with a view switch, which leaves the bar's tools the least room
+      const switched = write('changes-switch.html', { ...data, meta: { ...data.meta, views: [{ label: 'What we did', short: 'Did', href: 'changes-switch.html', current: true }, { label: 'What we should be doing', short: 'Should do', href: 'changes.html' }] } });
+      const cutOff = () => { const b = document.querySelector('header.bar'); return b.scrollWidth > b.clientWidth + 1 || [...b.querySelectorAll('button')].some(e => e.offsetParent && e.getBoundingClientRect().right > innerWidth + 0.5); };
       const problems = [];
       for (const [label, viewport, phone] of [['desktop', { width: 1440, height: 860 }, false], ['phone', { width: 390, height: 780 }, true]]) {
         const ctx = await browser.newContext({ viewport, ...(phone ? { deviceScaleFactor: 2, isMobile: true, hasTouch: true } : {}) });
@@ -467,9 +470,24 @@ const LAUNCH_SKIP_CODE = 77;
         if (!phone) for (let w = 721; w <= 1761; w += 40) {
           await page.setViewportSize({ width: w, height: 860 });
           await page.waitForTimeout(40);
-          if (await page.evaluate(() => { const b = document.querySelector('header.bar'); return b.scrollWidth > b.clientWidth + 1 || [...b.querySelectorAll('button')].some(e => e.offsetParent && e.getBoundingClientRect().right > innerWidth + 0.5); })) bad(`tools cut off at ${w}px`);
+          if (await page.evaluate(cutOff)) bad(`tools cut off at ${w}px`);
         }
         await ctx.close();
+      }
+      {
+        const page = await browser.newPage({ viewport: { width: 1440, height: 860 } });
+        if (D3) await page.route('https://cdnjs.cloudflare.com/**', r => r.fulfill({ body: D3, contentType: 'application/javascript' }));
+        await page.goto('file://' + switched);
+        await page.waitForFunction(() => window.__topo && window.__topo.state().visible > 0, null, { timeout: 15000 });
+        for (const features of [false, true]) {
+          await page.evaluate(on => { document.getElementById('btn-features').hidden = !on; }, features);
+          for (let w = 721; w <= 1761; w += 20) {
+            await page.setViewportSize({ width: w, height: 860 });
+            await page.waitForTimeout(25);
+            if (await page.evaluate(cutOff)) problems.push(`beside a view switch${features ? ' and Features' : ''}: tools cut off at ${w}px`);
+          }
+        }
+        await page.close();
       }
       console.log(`changes: ${problems.length ? 'FAILED ' + problems.join(' | ') : `one changed box and ${dep.size} that depend on it, listed, lit and put away again`}`);
       if (problems.length) failed = true;
