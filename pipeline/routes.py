@@ -43,7 +43,10 @@ PY_ROUTER = re.compile(r'(\w+)\s*=\s*(?:APIRouter|Blueprint)\(([^)]*)\)', re.S)
 PY_PREFIX = re.compile(r'(?:prefix|url_prefix)\s*=\s*["\']([^"\']*)["\']')
 PY_INCLUDE = re.compile(r'include_router\(\s*([\w.]+)(?:\s*,[^)]*?prefix\s*=\s*["\']([^"\']*)["\'])?')
 JS_ROUTE = re.compile(r'\b([A-Za-z_$][\w$]*)\.(get|post|put|patch|delete)\(\s*([\x60"\'])(/[^\x60"\']*)\3')
-JS_MOUNT = re.compile(r'\b([A-Za-z_$][\w$]*)\.use\(\s*([\x60"\'])(/[^\x60"\']*)\2\s*,\s*(?:(?:[^();]|\([^()]*\))*?,\s*)?([A-Za-z_$][\w$]*)\s*\)')
+JS_MOUNT_HEAD = re.compile(r'\b([A-Za-z_$][\w$]*)\.use\(\s*([\x60"\'])(/[^\x60"\'\n]*)\2')
+JS_IDENT = re.compile(r'[A-Za-z_$][\w$]*')
+JS_REGEX_PREV = set('(,[{:;=!?&|^~+-*%<>')
+JS_REGEX_KEYWORDS = {"return", "typeof", "void", "delete", "in", "instanceof", "new", "case", "of", "throw", "yield", "await"}
 JS_ROUTER = re.compile(r'\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:require\(\s*["\']express["\']\s*\)\.|\w+\.)?Router\([^)]*\)')
 JS_IMPORT = re.compile(r'\bimport\s+([A-Za-z_$][\w$]*)\s+from\s+["\'](\.[^"\']+)["\']')
 JS_REQUIRE = re.compile(r'\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*require\(\s*["\'](\.[^"\']+)["\']\s*\)')
@@ -502,6 +505,211 @@ def walk(root, exts):
                 yield p
 
 
+def _js_skip_string(text, i):
+    """Advance past a JS string or template literal starting at i."""
+    quote = text[i]
+    n = len(text)
+    i += 1
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == quote:
+            return i + 1
+        if quote != "`" and c in "\r\n":
+            return i
+        i += 1
+    return n
+
+
+def _js_skip_regex(text, i):
+    """Advance past a JS regex literal starting at '/', stopping at newline or EOF."""
+    n = len(text)
+    i += 1
+    in_class = False
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c in "\r\n":
+            return i
+        if c == "[":
+            in_class = True
+        elif c == "]":
+            in_class = False
+        elif c == "/" and not in_class:
+            return i + 1
+        i += 1
+    return n
+
+
+def _js_advance(text, i, prev_kind):
+    """Advance one JS token at i, skipping strings and regex literals (when prev_kind == 'punct').
+
+    Returns (next_index, new_prev_kind, unclosed).
+    """
+    n = len(text)
+    c = text[i]
+    if c in "'\"`":
+        end = _js_skip_string(text, i)
+        unclosed = end >= n and (c == "`" or (n > 0 and text[-1] != c))
+        return end, "value", unclosed
+    if c == "/":
+        if prev_kind == "punct":
+            return _js_skip_regex(text, i), "value", False
+        return i + 1, "punct", False
+    if c.isalpha() or c in "_$":
+        j = i + 1
+        while j < n and (text[j].isalnum() or text[j] in "_$"):
+            j += 1
+        word = text[i:j]
+        return j, ("punct" if word in JS_REGEX_KEYWORDS else "value"), False
+    if c.isdigit():
+        j = i + 1
+        while j < n and (text[j].isalnum() or text[j] in "._"):
+            j += 1
+        return j, "value", False
+    return i + 1, ("punct" if c in JS_REGEX_PREV else "value"), False
+
+
+def _js_mounts(text):
+    """Yield (parent, prefix, router_name) for Express-style .use('/prefix', ..., router) calls.
+
+    Scans arguments with balanced (), [], {} while skipping comments, strings, template literals,
+    and regex literals. Keeps total work linear even on unclosed calls, strings, or comments.
+    """
+    if ".use(" not in text:
+        return
+    n = len(text)
+    pos = 0
+    prev_kind = "punct"
+    while pos < n:
+        c = text[pos]
+        if c.isspace():
+            pos += 1
+            continue
+        if text.startswith("//", pos):
+            nl = text.find("\n", pos + 2)
+            pos = n if nl == -1 else nl + 1
+            continue
+        if text.startswith("/*", pos):
+            end = text.find("*/", pos + 2)
+            if end == -1:
+                return
+            pos = end + 2
+            continue
+        if c.isalpha() or c in "_$":
+            m = JS_MOUNT_HEAD.match(text, pos)
+            if not m:
+                pos, prev_kind, _ = _js_advance(text, pos, prev_kind)
+                continue
+        else:
+            pos, prev_kind, unclosed = _js_advance(text, pos, prev_kind)
+            if unclosed:
+                return
+            continue
+        parent, _, prefix = m.groups()
+        i = m.end()
+        while i < n:
+            c = text[i]
+            if c.isspace():
+                i += 1
+            elif text.startswith("//", i):
+                nl = text.find("\n", i + 2)
+                i = n if nl == -1 else nl + 1
+            elif text.startswith("/*", i):
+                end = text.find("*/", i + 2)
+                if end == -1:
+                    return
+                i = end + 2
+            else:
+                break
+        if i >= n:
+            return
+        if text[i] != ",":
+            pos = i
+            prev_kind = "value"
+            continue
+        i += 1
+        depth_stack = []
+        last_arg = ""
+        arg_token = ""
+        arg_count = 0
+        arg_prev_kind = "punct"
+        closed = False
+        while i < n:
+            c = text[i]
+            if c.isspace():
+                i += 1
+                continue
+            if text.startswith("//", i):
+                nl = text.find("\n", i + 2)
+                i = n if nl == -1 else nl + 1
+                continue
+            if text.startswith("/*", i):
+                end = text.find("*/", i + 2)
+                if end == -1:
+                    return
+                i = end + 2
+                continue
+            if c in "([{":
+                depth_stack.append(c)
+                if len(depth_stack) == 1:
+                    arg_count += 1
+                    if arg_count == 1:
+                        arg_token = c
+                i += 1
+                arg_prev_kind = "punct"
+                continue
+            if c in ")]}":
+                if not depth_stack:
+                    if c == ")":
+                        closed = True
+                        if arg_count:
+                            last_arg = arg_token if arg_count == 1 else ""
+                        i += 1
+                        break
+                    i += 1
+                    break
+                expected = {"(": ")", "[": "]", "{": "}"}[depth_stack[-1]]
+                if c == expected:
+                    depth_stack.pop()
+                i += 1
+                arg_prev_kind = "value"
+                continue
+            if c == "," and not depth_stack:
+                if arg_count:
+                    last_arg = arg_token if arg_count == 1 else ""
+                    arg_token = ""
+                    arg_count = 0
+                i += 1
+                arg_prev_kind = "punct"
+                continue
+            if c == ";" and not depth_stack:
+                i += 1
+                break
+            end, arg_prev_kind, unclosed = _js_advance(text, i, arg_prev_kind)
+            if unclosed:
+                return
+            if not depth_stack:
+                arg_count += 1
+                if arg_count == 1:
+                    arg_token = text[i:end]
+            i = end
+        if closed:
+            if JS_IDENT.fullmatch(last_arg):
+                yield parent, prefix, last_arg
+            pos = i
+            prev_kind = "value"
+        else:
+            if i >= n:
+                return
+            pos = i
+            prev_kind = "punct"
+
+
 def _collect_express(checkout, files):
     texts = {}
     for f in files:
@@ -521,7 +729,7 @@ def _collect_express(checkout, files):
                     imports[(f, name)] = (target, exported.group(1))
     incoming = {}
     for f, text in texts.items():
-        for parent, _, prefix, name in JS_MOUNT.findall(text):
+        for parent, prefix, name in _js_mounts(text):
             target = imports.get((f, name))
             if target is None and name in routers[f]:
                 target = (f, name)
