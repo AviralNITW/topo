@@ -221,7 +221,14 @@ MCP client (Cursor, Gemini CLI and others) starts it with this in its MCP settin
 mapping tokens. It names the boxes whose cited lines changed, the symbols removed or renamed and the files that
 still use them, everything that depends on those boxes, the connections between applications on the way, the
 connections whose evidence changed, and the features and flows involved. It also lists the new files the
-map doesn't show yet. Without Claude Code or Codex, run it yourself:
+map doesn't show yet.
+
+An edit to comments or blank lines counts as no change. In a big shared file, what counts as depending on the
+change is what uses a function or type that changed; the rest is listed apart, as using the same file. Topo reads
+that from the text of the code, in the languages it knows best (Python, JavaScript, TypeScript, Go, Java, Kotlin,
+C#, Swift, Rust, PHP, Ruby, C and C++), and where it can't tell, everything that uses the file counts.
+
+Without Claude Code or Codex, run it yourself:
 
 ```bash
 python3 -I pipeline/changes.py ~/topo-maps/<name> --base main --folder <your checkout> --page
@@ -244,7 +251,7 @@ caller the map missed is missing here too; only for a removed or renamed symbol 
 The same summary can be a comment on each pull request: how many boxes it touches and how many depend on them,
 old names still in use, a small chart of the parts it reaches, the changed boxes in a table, and the features,
 flows and tests involved. It is one comment, updated on every push, and a pull request that touches nothing on the
-map gets none. It needs no agent, model or API key.
+map, or changes only comments, gets none. It needs no agent, model or API key.
 
 Commit the map to the repository it describes (its `topo.config.json`, `skeleton.json` and `parts/`, and
 `flows.json` and `features.json` if it has them), in `.topo/` for example, and add `.github/workflows/topo.yml`:
@@ -424,7 +431,7 @@ viewer/topo.template.html    the viewer; map data is injected at build time
 viewer/shell.html            the shell every Topo page shares: theme, top bar and view switch
 pipeline/SCHEMA.md           the slice format mapping agents write
 pipeline/*.py                init, apk (decompiles an Android app package and lists its components), checkout, routes, brief, validate, build, refs, symcheck, depthcheck, finish,
-                             analyze, stack_report, drift, changes (what a code change touches), pr_comment (the same as a pull request comment), contracts, skim, anonymize, generalize, leakscan,
+                             analyze, stack_report, drift, changes and edits (what a code change touches), pr_comment (the same as a pull request comment), contracts, skim, anonymize, generalize, leakscan,
                              settings, depths (depths.json: overview, standard, deep), features (the
                              Features view), mcp_server (the map server for coding agents), unity
                              (which scripts each Unity scene and prefab holds), tokens (a run's token

@@ -19,12 +19,21 @@ It reports:
 
 - touched: the innermost boxes whose cited lines the change touches. A symbol whose name is gone from
   the file is "removed or renamed", with the files that still use the name. Lines outside every box count for the file's own box.
-- affected: what depends on the touched boxes, up to --depth connections away (default 2). Code that
-  was only added outside the boxes of a file isn't followed: nothing on the map uses it yet
+- affected: what depends on the touched boxes, up to --depth connections away (default 2). A new
+  definition isn't followed: nothing on the map uses it yet. Nor is a tool, a service or a person that uses a
+  touched box: what else they use has nothing to do with the change
+- same_file: what uses a changed file, where the change isn't in anything it names. In a file with boxes
+  of its own, a connection to the file's box counts as affected only when the lines that make it use a
+  name that changed, or one that uses such a name in that file (edits.py)
 - crosses_apps: the connections on that way that go from one application to another
 - connections_to_check: connections whose cited evidence is in the changed lines, so they may not hold now
 - features, features_downstream, flows, tests: what the touched and the affected boxes build and are part of
 - new_files and not_on_map: what the map doesn't show yet
+
+An edit to comments or blank lines touches nothing: the file is listed with "only_comments" when it has
+no other. That and the names are read in Python, JavaScript, TypeScript, Go, Java, Kotlin, C#, Swift,
+Rust, PHP, Ruby, C and C++. Where they can't be told (another language, a statement outside every
+definition, a default export), the edit counts as code and as the whole file.
 
 A map is read at one commit, and a branch starts at another. The changed lines are carried back to the
 map's commit through the diff between the two. Where those lines had already changed since the map was
@@ -45,6 +54,9 @@ import sys
 from collections import Counter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)   # -I leaves the script's folder off the path
+import edits  # noqa: E402
+
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.M)
 CITE = re.compile(r"^(.*?)(?::(\d+)(?:-(\d+))?)?$")
 END = 10 ** 9
@@ -124,23 +136,24 @@ def hunks_of(patch):
 
 
 def diff(top, base, head=None, paths=()):
-    """[{status, old, new, hunks}] between a commit and another, or the files on disk."""
+    """[{status, old, new, hunks, patch}] between a commit and another, or the files on disk."""
     ends = [base] + ([head] if head else [])
     tail = ["--", *paths] if paths else ["--"]
     fields = git(top, *DIFF, "--name-status", "-z", *ends, *tail).split("\0")
     files, i = [], 0
     while i < len(fields) - 1:
         status, two = fields[i][:1], fields[i][:1] in "RC"
-        files.append({"status": status, "old": fields[i + 1], "new": fields[i + 2] if two else fields[i + 1], "hunks": []})
+        files.append({"status": status, "old": fields[i + 1], "new": fields[i + 2] if two else fields[i + 1], "hunks": [], "patch": ""})
         i += 3 if two else 2
     # the patch lists the same files in the same order; a content line never starts with "diff --git"
     parts = re.split(r"^diff --git .*$", git(top, *DIFF, "-U0", *ends, *tail), flags=re.M)[1:]
     if len(parts) == len(files):
         for f, part in zip(files, parts):
-            f["hunks"] = hunks_of(part)
+            f["hunks"], f["patch"] = hunks_of(part), part
     else:   # a file that became a link, say, is listed once and shown twice
         for f in files:
-            f["hunks"] = hunks_of(git(top, *DIFF, "-U0", *ends, "--", *dict.fromkeys((f["old"], f["new"]))))
+            f["patch"] = git(top, *DIFF, "-U0", *ends, "--", *dict.fromkeys((f["old"], f["new"])))
+            f["hunks"] = hunks_of(f["patch"])
     return files
 
 
@@ -284,7 +297,7 @@ def read_repo(m, cites, repo, top, base=None, head=None):
         known = {f["new"] for f in files}
         for path in git(top, "ls-files", "--others", "--exclude-standard", "-z").split("\0"):
             if path and path not in known and not path.startswith(map_dir):
-                files.append({"status": "A", "old": path, "new": path, "hunks": []})
+                files.append({"status": "A", "old": path, "new": path, "hunks": [], "patch": ""})
 
     # the same files between the map's commit and the one the change starts from
     mapped = commit_of(top, repo["commit"]) if repo.get("commit") else None
@@ -310,7 +323,7 @@ def read_repo(m, cites, repo, top, base=None, head=None):
         ahead = git(top, "rev-list", "--count", f"{mapped}..{start}", check=False)
         out["commits_since_the_map"] = int(ahead) if ahead else None
 
-    touched, changed_at, new_files, unknown, listing = {}, {}, [], [], []
+    touched, changed_at, new_files, unknown, listing, named = {}, {}, [], [], [], {}
 
     def touch(nid, why, sure, path):
         t = touched.setdefault(nid, {"why": why, "sure": sure, "files": []})
@@ -346,7 +359,16 @@ def read_repo(m, cites, repo, top, base=None, head=None):
             continue
         found, changes = False, []
         length = None
-        for a, ac, _, _ in f["hunks"]:
+        # an edit to comments or blank lines changes nothing for whoever uses the code
+        lang, hunks = edits.family(new), edits.patch_lines(f["patch"])
+        before, after = (lambda: text_at(top, old, start)), (lambda: text_at(top, new, to))
+        quiet = edits.only_comments(hunks, lang, before, after) if len(hunks) == len(f["hunks"]) else []
+        if quiet and all(quiet) and status != "R":
+            listing[-1]["only_comments"] = True
+            continue
+        for (a, ac, _, _), skip in zip(f["hunks"], quiet or [False] * len(f["hunks"])):
+            if skip:
+                continue
             change = lines.touched(a, ac)
             changes.append(change)
             boxes = cites.at(then, change)
@@ -367,6 +389,15 @@ def read_repo(m, cites, repo, top, base=None, head=None):
                 found = True
         if not found and not cites.everything(then) and not cites.folder(then):
             unknown.append(prefix + new)
+        # in a file with boxes of its own, the names the change is about: only who uses one of them depends on it
+        inside = {a for _, _, nid in cites.spans.get(then, []) for a in m.above(nid)}
+        if lang and quiet and any(nid in inside for nid in cites.file(then)):
+            was, now = before(), after()
+            if was is not None and now is not None:
+                named[then] = edits.changed_names([h for h, skip in zip(hunks, quiet) if not skip], lang, was, now)
+                for nid in cites.file(then):   # lines added inside code that has no box: who uses that is known now
+                    if nid in touched:
+                        touched[nid]["named"] = True
         # a symbol whose name is gone from the file: the change its callers notice
         mine = [nid for nid, t in touched.items() if t["why"] == "changed" and prefix + new in t["files"] and symbol(nid)]
         if mine:
@@ -376,16 +407,43 @@ def read_repo(m, cites, repo, top, base=None, head=None):
                     touched[nid]["why"] = "removed or renamed"
                     touched[nid]["still"] = [prefix + p for p in still_named(top, symbol(nid), to) if not p.startswith(map_dir)]
     out["files"] = listing
-    return out, touched, changed_at, new_files, unknown
+
+    def uses(nid, path, evidence):
+        """Whether a box that uses a file names what changed in it, read at the map's commit, where the box's
+        lines are exact. True as well when that can't be told: it cites no file here, say."""
+        names = named.get(path)
+        if names is None:
+            return True
+        said, read = [], False
+        for cite in [*(m.nodes[nid].get("paths") or []), *(evidence or "").split(", ")]:
+            f, a, b = CITE.match(cite).groups()
+            if not f or f.endswith("/") or not f.startswith(prefix):
+                continue
+            if f not in texts:
+                texts[f] = text_at(top, f[len(prefix):], mapped or start)
+            if texts[f] is None:
+                continue
+            read = True
+            if edits.RUN in names and not edits.family(f):
+                return True    # settings and scripts don't name what is in a file: they run all of it
+            if a:
+                last = int(b) if b else next((hi for lo, hi, x in cites.spans.get(f, []) if x == nid and lo == int(a)), int(a))
+                said.append((texts[f], "\n".join(texts[f].split("\n")[int(a) - 1:last])))
+            else:
+                said.append((texts[f], texts[f]))
+        return not read or any(edits.mentions(part, names, whole) or edits.RUN in names and edits.runs(part, path) for whole, part in said)
+
+    texts = {}
+    return out, touched, changed_at, new_files, unknown, uses
 
 
 def impact(m, checkouts, base=None, head=None, depth=2):
     """The report. checkouts: [(repository of the map, folder to read it in)]"""
     cites = Cites(m)
-    repos, touched, changed_at, new_files, unknown, problems = [], {}, {}, [], [], []
+    repos, touched, changed_at, new_files, unknown, problems, readers = [], {}, {}, [], [], [], []
     for repo, top in checkouts:
         try:
-            one, t, at, new, un = read_repo(m, cites, repo, top, base, head)
+            one, t, at, new, un, uses = read_repo(m, cites, repo, top, base, head)
         except ChangeError as e:
             problems.append(str(e))
             continue
@@ -394,20 +452,28 @@ def impact(m, checkouts, base=None, head=None, depth=2):
         changed_at.update(at)
         new_files += new
         unknown += un
+        readers.append(uses)
     if not repos:
         raise ChangeError("; ".join(problems) or "no checkout to read")
 
     def app(nid):
         return (m.above(nid) or [nid])[-1]
 
+    def names_the_change(e, x):
+        """A connection to a file's box says only that the file is used: whether by what changed in it"""
+        if x not in via_file and touched[x]["why"] not in ("changed outside its boxes", ADDED):
+            return True
+        files = [p for p in m.nodes[x].get("paths") or [] if p in changed_at]   # none for a box that cites a folder
+        return not files or any(all(uses(e["from"], p, e.get("evidence")) for uses in readers) for p in files)
+
     # what depends on the touched boxes; at the first step also what names only the file around one
-    near, via_file = [nid for nid, t in touched.items() if t["why"] != ADDED], {}
-    for nid in near:
+    near, via_file = [nid for nid, t in touched.items() if t["why"] != ADDED or t.get("named")], {}
+    for nid in [nid for nid in near if touched[nid]["why"] != ADDED]:
         own = {CITE.match(p).group(1) for p in m.nodes[nid].get("paths") or []}
         for a in m.above(nid):
             if a not in touched and a not in via_file and any(p in own for p in m.nodes[a].get("paths") or []):
                 via_file[a] = nid
-    affected, tests, crossing, seen = {}, {}, {}, set(touched) | set(via_file)
+    affected, tests, crossing, seen, same_file = {}, {}, {}, set(touched) | set(via_file), {}
     frontier = near + list(via_file)
     for hop in range(1, depth + 1):
         nxt = []
@@ -416,8 +482,14 @@ def impact(m, checkouts, base=None, head=None, depth=2):
                 y = e["from"]
                 if y in touched or y in via_file:
                     continue
+                new = x in touched and touched[x]["why"] == ADDED
+                if new and not names_the_change(e, x):
+                    continue
                 if e.get("kind") == "tests":
                     tests.setdefault(y, via_file.get(x, x))
+                    continue
+                if hop == 1 and not new and not names_the_change(e, x):
+                    same_file.setdefault(y, {"through": x, "kind": e.get("kind"), "label": e.get("label"), "evidence": e.get("evidence")})
                     continue
                 if app(y) != app(x):
                     crossing.setdefault((y, e["to"], e.get("kind")), (e, "used by", hop))
@@ -425,7 +497,8 @@ def impact(m, checkouts, base=None, head=None, depth=2):
                     seen.add(y)
                     affected[y] = {"hop": hop, "through": via_file.get(x, x), "kind": e.get("kind"), "label": e.get("label"),
                                    "evidence": e.get("evidence"), "names_only_the_file": x in via_file}
-                    nxt.append(y)
+                    if m.nodes[y].get("kind") != "external":   # what else a tool or a person uses has nothing to do with it
+                        nxt.append(y)
         frontier = nxt
     for x in near:
         for e in m.out.get(x, []):
@@ -451,6 +524,7 @@ def impact(m, checkouts, base=None, head=None, depth=2):
     further = features(affected)
     return {"repositories": repos, "problems": problems, "touched": touched, "affected": affected, "tests": tests,
             "crossing": list(crossing.values()), "check": check, "features": direct,
+            "same_file": {y: a for y, a in same_file.items() if y not in affected},
             "features_downstream": Counter({f: n for f, n in further.items() if f not in direct}),
             "flows": [f for f in m.flows if any(s["node"] in touched for s in f.get("steps", []))],
             "new_files": [(p, cites.home(p)) for p in new_files], "not_on_map": unknown}
@@ -477,12 +551,17 @@ def report(m, found, limit=25):
     if touched:
         said += f"{count(len(affected), 'box depends', 'boxes depend')} on {'it' if len(touched) == 1 else 'them'}"
         said += f", {len(other)} in other applications. " if other else ". "
+    if found["same_file"]:
+        said += f"{count(len(found['same_file']), 'more box uses', 'more boxes use')} a changed file, but not by a name that changed. "
     gone = [nid for nid, t in touched.items() if t["why"] in ("removed or renamed", "file deleted") and (uses[nid] or t.get("still"))]
     if gone:
         said += f"{count(len(gone), 'removed or renamed box is', 'removed or renamed boxes are')} still in use. "
     if found["features"]:
         names = [m.features[f].get("name") or f for f, _ in found["features"].most_common(4)]
         said += f"Features: {', '.join(names)}" + (", and more. " if len(found["features"]) > 4 else ". ")
+    quiet = sum(bool(f.get("only_comments")) for f in files)
+    if quiet:
+        said += f"{count(quiet, 'file changes', 'files change')} only comments or blank lines. "
     if any(not t["sure"] for t in touched.values()):
         said += "Boxes marked sure: false may be off: their lines had already changed since the map was made. "
 
@@ -502,6 +581,9 @@ def report(m, found, limit=25):
     if areas:
         out["affected_areas"] = some([{"area": a, "boxes": n} for a, n in areas.most_common()], few)
     out["affected"] = some([m.brief(i) | {"in": m.trail(i)} | {k: v for k, v in affected[i].items() if v} for i in order], limit)
+    if found["same_file"]:
+        out["same_file"] = some([m.brief(i) | {"in": m.trail(i)} | {k: v for k, v in found["same_file"][i].items() if v}
+                                 for i in sorted(found["same_file"])], limit)
     rows = []
     for e, way, hop in sorted(found["crossing"], key=lambda c: (c[2], c[1] != "used by")):
         ends = {k: {"id": e[k], "name": m.nodes[e[k]].get("name"), "app": (m.trail(e[k]) or m.nodes[e[k]].get("name") or "").split(" > ")[0]}
@@ -563,6 +645,7 @@ def show(rep):
              + (f"\n      the old name is still in {', '.join(str(p) for p in x['still_named_in'][:5])}" if x.get("still_named_in") else "")),
             ("affected, by area", "affected_areas", lambda x: f"{x['area']}: {x['boxes']}"),
             ("affected", "affected", lambda x: f"{x['hop']} away: {x['id']}  in {x['in']}"),
+            ("use a changed file, not by a name that changed", "same_file", lambda x: f"{x['id']}  uses {x['through']}"),
             ("between applications", "crosses_apps", lambda x: f"{x['from']['id']} -> {x['to']['id']}  {x.get('label') or x['kind']}"),
             ("connections to check", "connections_to_check", lambda x: f"{x['from']['id']} -> {x['to']['id']}  {x['evidence']}"),
             ("features", "features", lambda x: f"{x['name']} ({x['boxes']})"),
@@ -607,7 +690,6 @@ def main():
     ap.add_argument("--page", nargs="?", const="")
     ap.add_argument("--comment")
     a = ap.parse_args()
-    sys.path.insert(0, HERE)   # -I leaves the script's folder off the path
     import mcp_server
     try:
         m = mcp_server.Map(os.path.realpath(a.map_dir))

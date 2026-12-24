@@ -87,6 +87,21 @@ class Comment(test_changes.Changes):
         self.assertIn(pr_comment.NOTHING, text)
         self.assertIn("no box cites a line of the 2 changed files, and 1 new file is not on it yet.", text)
 
+    def test_only_comments_changed(self):
+        self.edit("src/pay.py", "import bank", "# The bank.\nimport bank")
+        text = self.comment()
+        self.assertIn(pr_comment.NOTHING, text)
+        self.assertIn("Nothing on the map of Shop: only comments and blank lines changed.", text)
+        self.edit("README.txt", "Shop", "The shop")
+        self.assertIn("no box cites a line of the 1 changed file.", self.comment())
+
+    def test_who_only_uses_the_file_is_listed_apart(self):
+        self.shared()
+        self.edit("src/store.py", "db.get(i)", "db.get(i, 1)")
+        text = self.comment()
+        self.assertIn("**1 box** on the map of Shop, and **2 more** that depend on it", text)
+        self.assertIn("<b>2 more boxes use</b> a changed file, but not by a name that changed", text)
+
     def test_a_map_kept_in_the_repository_is_not_part_of_the_change(self):
         inside = os.path.join(self.repo, ".topo")
         os.rename(self.map, inside)
