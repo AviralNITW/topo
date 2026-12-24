@@ -99,8 +99,9 @@ def markdown(m, found, report):
     touched, affected = report["touched"], report.get("affected", [])
     files, new = report["files"], report.get("new_files", [])
     if not touched:
-        return (f"{MARK}\n{NOTHING}\n### What this change touches\n\nNothing on the map of {words(m.meta.get('title') or m.name)}: "
-                f"no box cites a line of the {n_of(len(files), 'changed file')}"
+        quiet = sum(bool(f.get("only_comments")) for f in files)
+        why = "only comments and blank lines changed" if quiet and quiet == len(files) else f"no box cites a line of the {n_of(len(files) - quiet, 'changed file')}"
+        return (f"{MARK}\n{NOTHING}\n### What this change touches\n\nNothing on the map of {words(m.meta.get('title') or m.name)}: {why}"
                 + (f", and {n_of(len(new), 'new file')} {'is' if len(new) == 1 else 'are'} not on it yet" if new else "") + ".\n")
 
     def app(nid):
@@ -145,6 +146,10 @@ def markdown(m, found, report):
         direct = sum(x["hop"] == 1 for x in affected)
         out += fold(f"<b>{n_of(len(affected), 'box depends', 'boxes depend')} on {it}</b>, {direct:,} directly",
                     rows[:ROWS] + ([f"- and {len(rows) - ROWS:,} more parts"] if len(rows) > ROWS else []))
+    same = report.get("same_file", [])
+    if same:
+        out += fold(f"<b>{n_of(len(same), 'more box uses', 'more boxes use')}</b> a changed file, but not by a name that changed",
+                    [listed([code(x["name"]) for x in same], 2 * NAMES)])
     for key, title in (("crosses_apps", "between applications"), ("connections_to_check", "with its evidence in the changed lines")):
         found_rows = report.get(key, [])
         if found_rows:

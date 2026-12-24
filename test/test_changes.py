@@ -193,6 +193,87 @@ class Changes(unittest.TestCase):
         self.assertEqual([x["evidence"] for x in rep["connections_to_check"]], ["src/orders.py:9"])
         self.assertEqual(rep["not_on_map"], ["README.txt"])
 
+    def shared(self):
+        """A file with boxes of its own that several others use, by its box"""
+        self.write("src/store.py", "import db\n\ndef find(i):\n    return row(i)\n\ndef wipe(ids):\n    db.drop(ids)\n\n"
+                                   "def row(i):\n    return db.get(i)\n\ndef main():\n    wipe([])\n\nif __name__ == '__main__':\n    main()\n")
+        self.write("src/a.py", "from store import find\n\ndef a():\n    return find(1)\n")
+        self.write("src/b.py", "from store import wipe\n\ndef b():\n    wipe([1])\n")
+        self.write("src/c.py", "import a\n\ndef c():\n    a.a()\n")
+        self.write("nightly.yml", "run: python src/store.py\n")
+        self.config(self.commit("shared"))
+        fn = {"kind": "function", "summary": "Does it."}
+        top = {"parent": "shop.core", "kind": "module", "summary": "M."}
+        self.put("parts/shared.json", {"area": "shared", "nodes": [
+            {"id": "f:src/store.py", "name": "Store", "paths": ["src/store.py"], **top},
+            {"id": "f:src/store.py#find", "parent": "f:src/store.py", "name": "find", "paths": ["src/store.py:3-4"], **fn},
+            {"id": "f:src/a.py#a", "parent": "shop.core", "name": "a", "paths": ["src/a.py:3-4"], **fn},
+            {"id": "f:src/b.py#b", "parent": "shop.core", "name": "b", "paths": ["src/b.py:3-4"], **fn},
+            {"id": "f:src/c.py#c", "parent": "shop.core", "name": "c", "paths": ["src/c.py:3-4"], **fn},
+            {"id": "f:nightly.yml", "name": "Nightly", "paths": ["nightly.yml"], **top},
+            {"id": "ext:cron", "name": "Cron", "kind": "external", "summary": "Runs it."},
+            {"id": "f:web/clock.js", "parent": "app:web", "name": "Clock", "kind": "module", "summary": "C.", "paths": ["web/buy.js"]}],
+            "edges": [
+                {"from": "f:src/a.py#a", "to": "f:src/store.py", "kind": "calls", "label": "finds", "evidence": "src/a.py:4"},
+                {"from": "f:src/b.py#b", "to": "f:src/store.py", "kind": "calls", "label": "wipes", "evidence": "src/b.py:4"},
+                {"from": "f:src/c.py#c", "to": "f:src/a.py#a", "kind": "calls", "label": "calls a", "evidence": "src/c.py:4"},
+                {"from": "f:nightly.yml", "to": "f:src/store.py", "kind": "calls", "label": "runs it", "evidence": "nightly.yml:1"},
+                {"from": "ext:cron", "to": "f:nightly.yml", "kind": "calls", "label": "starts it"},
+                {"from": "ext:cron", "to": "f:src/b.py#b", "kind": "calls", "label": "starts b"},
+                {"from": "f:web/clock.js", "to": "ext:cron", "kind": "calls", "label": "asks cron"}]})
+
+    def uses(self, rep):
+        return {x["id"] for x in rep.get("affected", [])}, {x["id"] for x in rep.get("same_file", [])}
+
+    def edit(self, path, old, new):
+        text = Path(self.repo, path).read_text(encoding="utf-8")
+        self.assertIn(old, text)
+        self.write(path, text.replace(old, new))
+
+    def test_a_shared_file_reaches_only_who_uses_what_changed(self):
+        self.shared()
+        self.edit("src/store.py", "db.get(i)", "db.get(i, 1)")     # row, which find uses
+        rep = self.read()
+        self.assertEqual(self.uses(rep), ({"f:src/a.py#a", "f:src/c.py#c"}, {"f:src/b.py#b", "f:nightly.yml"}))
+        self.assertIn("2 more boxes use a changed file, but not by a name that changed.", rep["summary"])
+
+    def test_what_a_file_does_when_run_reaches_who_runs_it(self):
+        self.shared()
+        self.edit("src/store.py", "db.drop(ids)", "db.clear(ids)")   # wipe, which main uses
+        self.assertEqual(self.uses(self.read(depth=1)), ({"f:src/b.py#b", "f:nightly.yml"}, {"f:src/a.py#a"}))
+
+    def test_nothing_is_followed_past_a_tool_or_a_person(self):
+        self.shared()
+        self.edit("src/store.py", "db.drop(ids)", "db.clear(ids)")
+        affected, _ = self.uses(self.read(depth=4))
+        self.assertIn("ext:cron", affected)
+        self.assertNotIn("f:web/clock.js", affected)
+
+    def test_a_change_no_definition_holds_reaches_everyone(self):
+        self.shared()
+        self.edit("src/store.py", "    main()\n", "    main()\nfind.cache = {}\n")
+        self.write("src/store.py", Path(self.repo, "src/store.py").read_text(encoding="utf-8"))
+        self.config(self.commit("loose"))
+        self.edit("src/store.py", "find.cache = {}", "find.cache = None")
+        self.assertEqual(self.uses(self.read(depth=1)), ({"f:src/a.py#a", "f:src/b.py#b", "f:nightly.yml"}, set()))
+
+    def test_comments_and_blank_lines_touch_nothing(self):
+        self.edit("src/pay.py", "def charge", "# Takes the money.\n\ndef charge")
+        rep = self.read()
+        self.assertEqual((rep.get("touched", []), rep.get("not_on_map", [])), ([], []))
+        self.assertTrue(rep["files"][0]["only_comments"])
+        self.assertIn("1 file changes only comments or blank lines.", rep["summary"])
+        self.edit("src/pay.py", "bank.take(total)", "bank.take(total, 1)")   # and a line of code with them
+        rep = self.read()
+        self.assertIn("f:src/pay.py#charge", {x["id"] for x in rep["touched"]})
+        self.assertNotIn("only_comments", rep["files"][0])
+
+    def test_a_comment_mark_inside_a_string_is_code(self):
+        self.write("src/pay.py", "import bank\n\ndef charge(total):\n    bank.take('''\n# one\n''')\n")
+        self.config(self.commit("string"))
+        self.edit("src/pay.py", "# one", "# two")
+        self.assertIn("f:src/pay.py", " ".join(x["id"] for x in self.read()["touched"]))
+
     def test_another_checkout_of_the_same_repository(self):
         tree = os.path.join(self.t, "worktree")
         self.git("worktree", "add", "-q", "-b", "side", tree)
