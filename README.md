@@ -343,6 +343,13 @@ as Markdown.
 `routes.py` reads Spring controllers in Java and Kotlin. It combines literal class and method
 paths, keeps variables such as `{id}` and cites the method name. It skips computed paths.
 
+`routes.py` also reads ASP.NET Core controllers in C#: literal class `[Route]` paths and method
+`[HttpGet]`, `[HttpPost]`, `[HttpPut]`, `[HttpPatch]` and `[HttpDelete]` paths, with `[controller]`
+and `[action]` filled in lower case, method paths starting with `/` or `~/` replacing the class
+path, `{id:int}` and `{id?}` written as `{id}`, and `{*rest}` or `{**rest}` written as `{rest:path}`.
+It cites the method's line, skips computed paths, and does not read minimal APIs or prefixes added
+when the server starts.
+
 `skim.py` reads Go package comments and documented exported functions, methods and types.
 It follows imports within the same Go module using the nearest `go.mod`, skipping `vendor/`
 and `_test.go` files.

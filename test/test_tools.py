@@ -186,6 +186,75 @@ class Orders {
                              ["DELETE", prefix + "/{id}", "src/Orders.kt:9"]])
         self.assertCountEqual(rows, expected)
 
+    def test_routes_aspnet_controllers(self):
+        self.repo.write("src/UsersController.cs", '''[ApiController]
+[Route("api/[controller]")]
+public class UsersController : ControllerBase
+{
+    [HttpGet]
+    public IActionResult List() => Ok();
+
+    [HttpGet("{id:int}")]
+    public IActionResult Get(int id) => Ok();
+
+    [HttpGet("~/health")]
+    public IActionResult Health() => Ok();
+
+    [HttpPost, Authorize]
+    public IActionResult Create([FromBody] User user) => Ok();
+
+    [HttpPut("/override/{id?}")]
+    [HttpDelete("/override/{id}")]
+    public IActionResult Edit(int id) => Ok();
+}
+''')
+        self.repo.commit()
+        out = os.path.join(self.t, "aspnet.json")
+        r = tool("routes.py", self.repo.root, "src", "--out", out)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(Path(out).read_text(encoding="utf-8")), [
+            ["GET", "/api/users", "src/UsersController.cs:6"],
+            ["POST", "/api/users", "src/UsersController.cs:15"],
+            ["GET", "/api/users/{id}", "src/UsersController.cs:9"],
+            ["GET", "/health", "src/UsersController.cs:12"],
+            ["DELETE", "/override/{id}", "src/UsersController.cs:19"],
+            ["PUT", "/override/{id}", "src/UsersController.cs:19"],
+        ])
+
+    def test_routes_aspnet_action_tokens_catch_alls_and_skips(self):
+        self.repo.write("src/OrdersController.cs", '''[Route("[controller]/[action]")]
+public class OrdersController : Controller
+{
+    [HttpPatch]
+    public IActionResult Change() => Ok();
+
+    [HttpGet("/absolute")]
+    public IActionResult Absolute() => Ok();
+
+    [HttpPost(BASE + "/computed")]
+    public IActionResult Computed() => Ok();
+
+    // [HttpGet("/commented")]
+    /* [HttpPost("/blocked")] */
+    private const string Example = "[HttpDelete(\\"/quoted\\")]";
+
+    [HttpPost("files/{*rest}")]
+    [HttpGet("older/{**rest}/{name?}")]
+    [Authorize(Roles = "admin,user")]
+    public IActionResult Files() => Ok();
+}
+''')
+        self.repo.commit()
+        out = os.path.join(self.t, "aspnet_tokens.json")
+        r = tool("routes.py", self.repo.root, "src", "--out", out)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(Path(out).read_text(encoding="utf-8")), [
+            ["GET", "/absolute", "src/OrdersController.cs:8"],
+            ["PATCH", "/orders/change", "src/OrdersController.cs:5"],
+            ["POST", "/orders/files/files/{rest:path}", "src/OrdersController.cs:20"],
+            ["GET", "/orders/files/older/{rest:path}/{name}", "src/OrdersController.cs:20"],
+        ])
+
     def test_routes_laravel_web_group(self):
         path = "app/Http/routes.php"
         self.repo.write(path, '''<?php
@@ -1371,6 +1440,8 @@ class HostileInput(unittest.TestCase):
             "laravel": lambda: list(routes._collect_laravel("<?php\n" + "Route::get('/a', f());\n" * n, "web.php")),
             "spring": lambda: list(routes._collect_spring(
                 "@RestController\nclass C {\n" + '@GetMapping("/a") void a() {}\n' * n + "}\n", "C.java")),
+            "aspnet": lambda: list(routes._collect_aspnet(
+                '[Route("api")]\nclass C {\n' + '[HttpGet("/a")] void a() {}\n' * n + "}\n", "C.cs")),
         }
         for name, scan in cases.items():
             with self.subTest(framework=name):
@@ -1379,7 +1450,8 @@ class HostileInput(unittest.TestCase):
                 self.assertLess(time.perf_counter() - start, 2)
                 self.assertEqual(len(rows), n)
                 self.assertEqual((rows[0][2], rows[-1][2]), {"laravel": ("web.php:2", f"web.php:{n + 1}"),
-                                                             "spring": ("C.java:3", f"C.java:{n + 2}")}[name])
+                                                             "spring": ("C.java:3", f"C.java:{n + 2}"),
+                                                             "aspnet": ("C.cs:3", f"C.cs:{n + 2}")}[name])
 
     def test_skim_reads_a_large_file_once(self):
         import skim

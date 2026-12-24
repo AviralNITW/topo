@@ -21,6 +21,10 @@ Go test-helper packages, folders ending in "test", are skipped) and Django (path
 url() in urlpatterns, following include() prefixes from the URLconfs that no other one includes).
 Spring in Java and Kotlin uses literal class and method mappings and cites the method name.
 Laravel's routes/web.php, routes/api.php (prefixed with /api) and app/Http/routes.php supply literal Route calls outside prefixed groups.
+ASP.NET Core in C# uses literal class [Route("...")] paths and method [HttpGet], [HttpPost], [HttpPut],
+[HttpPatch] and [HttpDelete] paths, with [controller] and [action] filled in lower case, {id:int} and {id?}
+written as {id} and {*rest} as {rest:path}; method paths starting with / or ~/ replace the class path,
+computed paths are skipped, and minimal APIs are not read.
 Paths come out as declared, with the router prefix; tests and vendor/ folders are skipped. Read the
 result: a route registered dynamically will not appear.
 
@@ -848,6 +852,230 @@ def _collect_spring(text, rel):
         i += 1
 
 
+# Consume comments and strings before looking for attributes, so examples inside them are never routes.
+# An unclosed one runs to the end of the file, so no input makes the scan quadratic.
+CS_TOKEN = re.compile(
+    r'//[^\n]*|/\*.*?(?:\*/|\Z)'
+    r'|@\$?"(?:""|[^"])*"?|\$@"(?:""|[^"])*"?'
+    r'|\$?"(?:\\.|[^"\\\n])*"?'
+    r"|'(?:\\.|[^'\\\n])*'?"
+    r'|@?[A-Za-z_]\w*|\w+|[^\s]', re.S)
+CS_STRING = re.compile(r'"(?:\\.|[^"\\\n])*"|@"(?:""|[^"])*"', re.S)
+CS_IDENT = re.compile(r"@?[A-Za-z_]\w*")
+ASPNET_METHODS = {"HttpGet": "GET", "HttpPost": "POST", "HttpPut": "PUT",
+                  "HttpPatch": "PATCH", "HttpDelete": "DELETE"}
+ASPNET_CATCH_ALL = re.compile(r"\{\*{1,2}([A-Za-z_]\w*)\}")
+ASPNET_PARAM = re.compile(r"\{([A-Za-z_]\w*)(?::[^{}]*)?\??\}")
+
+
+def _cs_attributes(words, i):
+    """Parse the attribute list at words[i] == "["; return its (name, argument tokens) pairs and the next index."""
+    depth = 0
+    j = i
+    while j < len(words):
+        if words[j] == "[":
+            depth += 1
+        elif words[j] == "]":
+            depth -= 1
+            if depth == 0:
+                break
+        j += 1
+    if j == i + 2 and CS_IDENT.fullmatch(words[i + 1]):
+        name = words[i + 1].lstrip("@")
+        if name.endswith("Attribute"):
+            name = name[:-9]
+        return [(name, None)], j + 1
+    parts = []
+    current = []
+    paren = brace = bracket = 0
+    for word in words[i + 1:j]:
+        if word == "(":
+            paren += 1
+        elif word == ")":
+            paren -= 1
+        elif word == "{":
+            brace += 1
+        elif word == "}":
+            brace -= 1
+        elif word == "[":
+            bracket += 1
+        elif word == "]":
+            bracket -= 1
+        if word == "," and not (paren or brace or bracket):
+            parts.append(current)
+            current = []
+        else:
+            current.append(word)
+    if current:
+        parts.append(current)
+    attrs = []
+    for part in parts:
+        if len(part) >= 2 and re.fullmatch(r"[A-Za-z_]\w*", part[0]) and part[1] == ":":
+            part = part[2:]
+        end = 0
+        while end < len(part) and CS_IDENT.fullmatch(part[end]):
+            end += 1
+            if end < len(part) and part[end] == ".":
+                end += 1
+            else:
+                break
+        if not end or (end == len(part) and part[end - 1] == "."):
+            continue
+        name = part[end - 1].lstrip("@")
+        if name.endswith("Attribute"):
+            name = name[:-9]
+        args = None
+        if end < len(part) and part[end] == "(":
+            close = end
+            depth = 0
+            while close < len(part):
+                if part[close] == "(":
+                    depth += 1
+                elif part[close] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                close += 1
+            args = part[end + 1:close]
+        attrs.append((name, args))
+    return attrs, j + 1
+
+
+def _cs_literal(tokens):
+    """The value of a literal attribute argument, or None when the argument is computed."""
+    if not tokens:
+        return ""
+    if len(tokens) >= 3 and tokens[0].lower() == "template" and tokens[1] == "=":
+        tokens = tokens[2:]
+    if len(tokens) != 1 or not CS_STRING.fullmatch(tokens[0]):
+        return None
+    raw = tokens[0]
+    if raw.startswith("@"):
+        return raw[2:-1].replace('""', '"')
+    return re.sub(r"\\(.)", r"\1", raw[1:-1])
+
+
+def _aspnet_path(template, controller, action):
+    """Fill controller and action tokens and simplify route parameters."""
+    if "[" in template:
+        template = re.sub(r"\[controller\]", controller, template, flags=re.I)
+        template = re.sub(r"\[action\]", action, template, flags=re.I)
+    if "{" in template:
+        template = ASPNET_PARAM.sub(r"{\1}", template)
+        template = ASPNET_CATCH_ALL.sub(r"{\1:path}", template)
+    return template
+
+
+def _aspnet_join(class_template, method_template, controller, action):
+    """Combine a controller's route with a method's route, letting an absolute method path replace it."""
+    class_path = _aspnet_path(class_template, controller, action)
+    method_path = _aspnet_path(method_template, controller, action)
+    if class_path.startswith("~/"):
+        class_path = class_path[1:]
+    if method_path.startswith("~/"):
+        method_path = method_path[1:]
+    if method_path.startswith("/"):
+        return _join_path("", method_path)
+    return _join_path(class_path, method_path)
+
+
+def _collect_aspnet(text, rel):
+    """Read attribute routes from ASP.NET Core controllers in one C# file."""
+    if "Route" not in text and "Http" not in text:
+        return []
+    raw = [(m.group(), m.start()) for m in CS_TOKEN.finditer(text)
+           if not m.group().startswith(("//", "/*"))]
+    words = [w for w, _ in raw]
+    line_of = _line_of(text)
+    rows = []
+    stack = []       # class contexts (dict), namespace blocks (None) and method bodies ("body")
+    pending = []
+    header = None
+    in_member = False
+    i = 0
+    while i < len(raw):
+        word = words[i]
+        top = stack[-1] if stack else None
+        if top == "body":
+            if word == "{":
+                stack.append("body")
+            elif word == "}":
+                stack.pop()
+                pending.clear()
+            i += 1
+            continue
+        if header is not None:
+            if word == "{":
+                stack.append(header)
+                header = None
+            i += 1
+            continue
+        if in_member:
+            if word == "{":
+                stack.append("body")
+                in_member = False
+            elif word == ";":
+                in_member = False
+            i += 1
+            continue
+        if word == "[":
+            attrs, i = _cs_attributes(words, i)
+            pending.extend(attrs)
+            continue
+        if word == "class" and isinstance(top, (dict, type(None))):
+            name = words[i + 1] if i + 1 < len(words) else ""
+            controller = name[:-10] if name.lower().endswith("controller") else name
+            prefixes = []
+            route_seen = False
+            for attr_name, args in pending:
+                if attr_name == "Route":
+                    route_seen = True
+                    literal = _cs_literal(args)
+                    if literal is not None:
+                        prefixes.append(literal)
+            header = {"name": controller.lower(), "prefixes": prefixes if route_seen else [""]}
+            pending = []
+            i += 2
+            continue
+        if word == "(" and isinstance(top, dict):
+            back = i - 1
+            generics = 0
+            while back >= 0:
+                if words[back] == ">":
+                    generics += 1
+                elif words[back] == "<":
+                    generics -= 1
+                elif not generics and CS_IDENT.fullmatch(words[back]):
+                    break
+                back -= 1
+            member = words[back].lstrip("@") if back >= 0 else ""
+            line = line_of(raw[back][1]) if back >= 0 else 0
+            action = member.lower()
+            for attr_name, args in pending:
+                method = ASPNET_METHODS.get(attr_name)
+                if method is None:
+                    continue
+                template = _cs_literal(args)
+                if template is None:
+                    continue
+                for class_template in top["prefixes"]:
+                    rows.append((method, _aspnet_join(class_template, template, top["name"], action),
+                                 f"{rel}:{line}"))
+            pending = []
+            in_member = True
+            i += 1
+            continue
+        if word == "{":
+            stack.append("body" if isinstance(top, dict) else None)
+            pending.clear()
+        elif word == "}":
+            if stack:
+                stack.pop()
+            pending.clear()
+        i += 1
+    return rows
+
+
 # Consume strings and comments before looking for calls, so examples inside them are never routes.
 # An unclosed one runs to the end of the file, so no input makes the scan quadratic.
 PHP_TOKEN = re.compile(
@@ -933,6 +1161,9 @@ def collect(checkout, folder="."):
     for f in sorted(walk(base, (".java", ".kt"))):
         with open(f, encoding="utf-8", errors="replace") as stream:
             rows.extend(_collect_spring(stream.read(), os.path.relpath(f, checkout).replace(os.sep, "/")))
+    for f in sorted(walk(base, (".cs",))):
+        with open(f, encoding="utf-8", errors="replace") as stream:
+            rows.extend(_collect_aspnet(stream.read(), os.path.relpath(f, checkout).replace(os.sep, "/")))
     go_func_rows = {}
     go_mounts = []
     for f in sorted(walk(base, (".go",))):
