@@ -23,6 +23,7 @@ Spring in Java and Kotlin uses literal class and method mappings and cites the m
 NestJS in TypeScript reads @Controller classes and their @Get, @Post, @Put, @Patch, @Delete and @All
 methods, prefixed by app.setGlobalPrefix when the folder has exactly one such call.
 Next.js paths come from App Router handler files and Pages Router API files, without rewrites or basePath.
+An optional catch-all, [[...rest]], is listed twice: at the path before it and at {rest:path}.
 Laravel's routes/web.php, routes/api.php (prefixed with /api) and app/Http/routes.php supply literal Route calls outside prefixed groups.
 Paths come out as declared, with the router prefix; tests and vendor/ folders are skipped. Read the
 result: a route registered dynamically will not appear.
@@ -774,12 +775,16 @@ def _collect_next(checkout, text, rel):
         segments = [s for s in segments if not (s.startswith("(") and s.endswith(")"))]
     else:
         return
-    path = NEXT_PARAM.sub(lambda m: "{%s%s}" % (m[1] or m[3], ":path" if m[1] or m[2] else ""), "/" + "/".join(segments))
+    served = [segments]
+    if segments and segments[-1].startswith("[[..."):
+        served.insert(0, segments[:-1])  # an optional catch-all also answers at the path before it
+    paths = [NEXT_PARAM.sub(lambda m: "{%s%s}" % (m[1] or m[3], ":path" if m[1] or m[2] else ""), "/" + "/".join(s))
+             for s in served]
     for name, line in _next_exports(text):
         if pages and name == "default":
-            yield "ANY", path, f"{rel}:{line}"
+            yield from (("ANY", path, f"{rel}:{line}") for path in paths)
         elif not pages and name in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
-            yield name, path, f"{rel}:{line}"
+            yield from ((name, path, f"{rel}:{line}") for path in paths)
 
 
 def _collect_express(checkout, texts):

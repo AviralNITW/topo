@@ -435,8 +435,20 @@ export const DELETE = remove;
         r = tool("routes.py", self.repo.root, ".", "--out", out)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertCountEqual(json.loads(Path(out).read_text(encoding="utf-8")), [
+            ["GET", "/api", "app/api/[[...route]]/route.ts:1"],
             ["GET", "/api/{route:path}", "app/api/[[...route]]/route.ts:1"],
+            ["ANY", "/api/files", "pages/api/files/[[...tail]].ts:1"],
             ["ANY", "/api/files/{tail:path}", "pages/api/files/[[...tail]].ts:1"],
+        ])
+
+    def test_routes_next_optional_catch_all_at_the_root(self):
+        self.repo.write("app/(site)/[[...slug]]/route.ts", "export const GET = read;")
+        out = os.path.join(self.t, "next.json")
+        r = tool("routes.py", self.repo.root, ".", "--out", out)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertCountEqual(json.loads(Path(out).read_text(encoding="utf-8")), [
+            ["GET", "/", "app/(site)/[[...slug]]/route.ts:1"],
+            ["GET", "/{slug:path}", "app/(site)/[[...slug]]/route.ts:1"],
         ])
 
     def test_routes_next_app_named_project(self):
@@ -1245,6 +1257,19 @@ class Contracts(unittest.TestCase):
         r, rep = self.run_check([{"name": "Shop", "repo": self.shop.root, "bases": ["PLATFORM_URL"]}])
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("all contracts hold", r.stdout)
+
+    def test_a_next_optional_catch_all_serves_its_bare_path(self):
+        self.platform.write("web/app/api/[[...route]]/route.ts", "export const GET = read;")
+        self.platform.write("web/app/docs/[...page]/route.ts", "export const GET = read;")
+        self.platform.commit("a Next.js app")
+        self.shop.write("shop/client.py", "import os, httpx\nB = os.environ['PLATFORM_URL']\nhttpx.get(f'{B}/api')\n"
+                        "httpx.get(f'{B}/api/items/7')\nhttpx.get(f'{B}/docs')\nhttpx.get(f'{B}/docs/intro')\n")
+        self.shop.commit()
+        r, rep = self.run_check([self.caller()], {"repo": self.platform.root, "folder": "web"})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual({c["path"]: c["target"] for c in rep["contracts"][0]["callers"][0]["calls"]}, {
+            "/api": "served", "/api/items/7": "served",
+            "/docs": "missing", "/docs/intro": "served"})   # [...page] needs at least one segment
 
     def test_submodule_pin_is_checked_at_its_commit(self):
         self.shop.write("shop/client.py", "import os, httpx\nB = os.environ['PLATFORM_URL']\nhttpx.post(f'{B}/v1/items/a/hold')\n")
