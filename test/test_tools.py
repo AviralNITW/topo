@@ -186,6 +186,111 @@ class Orders {
                              ["DELETE", prefix + "/{id}", "src/Orders.kt:9"]])
         self.assertCountEqual(rows, expected)
 
+    def test_routes_nestjs_controllers(self):
+        users = '''import { Controller, Delete, Get } from '@nestjs/common';
+
+@Controller('users')
+export class UsersController {
+  @Get()
+  findAll() {}
+
+  @Get(':id')
+  findOne() {}
+
+  @Delete(':id')
+  remove() {}
+}
+'''
+        articles = '''import { All, ApiResponse, Controller, Param, Patch, Post } from '@nestjs/common';
+
+@Controller({ path: 'articles' })
+export class ArticlesController {
+  // @Get('/commented')
+  @Post(':slug/comments')
+  @ApiResponse({ status: 201, type: Object })
+  async addComment(@Param('slug') slug: string) {}
+  @All('share')
+  share() {}
+  @Patch(BASE + '/computed')
+  computed() {}
+}
+'''
+        self.repo.write("src/users/users.controller.ts", users)
+        self.repo.write("src/articles/articles.controller.ts", articles)
+        self.repo.write("src/dynamic/dynamic.controller.ts", "const PREFIX = 'x';\n@Controller(PREFIX)\n"
+                        "export class DynamicController {\n  @Get()\n  list() {}\n}\n")
+        self.repo.write("src/main.ts", "app.setGlobalPrefix('api');\n")
+        self.repo.write("b/users.controller.ts", users)
+        self.repo.write("b/main.ts", "app.setGlobalPrefix('api');\napp.setGlobalPrefix('v2');\n")
+        self.repo.commit()
+        out = os.path.join(self.t, "nest.json")
+        r = tool("routes.py", self.repo.root, "src", "--out", out)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = json.loads(Path(out).read_text(encoding="utf-8"))
+        self.assertCountEqual(rows, [
+            ["GET", "/api/users", "src/users/users.controller.ts:6"],
+            ["GET", "/api/users/:id", "src/users/users.controller.ts:9"],
+            ["DELETE", "/api/users/:id", "src/users/users.controller.ts:12"],
+            ["POST", "/api/articles/:slug/comments", "src/articles/articles.controller.ts:8"],
+            ["ANY", "/api/articles/share", "src/articles/articles.controller.ts:10"],
+        ])
+        out = os.path.join(self.t, "nest-two-prefixes.json")
+        r = tool("routes.py", self.repo.root, "b", "--out", out)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = json.loads(Path(out).read_text(encoding="utf-8"))
+        self.assertCountEqual(rows, [
+            ["GET", "/users", "b/users.controller.ts:6"],
+            ["GET", "/users/:id", "b/users.controller.ts:9"],
+            ["DELETE", "/users/:id", "b/users.controller.ts:12"],
+        ])
+
+    def test_routes_nestjs_path_lists_wrapped_args_and_computed_options(self):
+        lists = (
+            "import { Controller, Get } from '@nestjs/common';\n\n"
+            "@Controller({ path: ['lists', 'items'] })\n"
+            "export class ListsController {\n"
+            "  @Get(['/a', '/b'])\n"
+            "  pair() {}\n"
+            "  @Get(\n"
+            "    ':organizationId/projects/:projectId',\n"
+            "  )\n"
+            "  wrapped() {}\n"
+            "}\n"
+        )
+        shorthand = ("import { Controller, Get } from '@nestjs/common';\n\n"
+                     "@Controller({ path, host: 'x' })\n"
+                     "export class ShorthandController {\n  @Get()\n  list() {}\n}\n")
+        computed = ("import { Controller, Get } from '@nestjs/common';\n\n"
+                    "@Controller({ path: 'users/' + VERSION })\n"
+                    "export class ComputedController {\n  @Get()\n  list() {}\n}\n")
+        self.repo.write("lists/lists.controller.ts", lists)
+        self.repo.write("lists/shorthand.controller.ts", shorthand)
+        self.repo.write("lists/computed.controller.ts", computed)
+        self.repo.commit()
+        out = os.path.join(self.t, "nest-lists.json")
+        r = tool("routes.py", self.repo.root, "lists", "--out", out)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = json.loads(Path(out).read_text(encoding="utf-8"))
+        self.assertCountEqual(rows, [
+            ["GET", "/lists/a", "lists/lists.controller.ts:6"],
+            ["GET", "/lists/b", "lists/lists.controller.ts:6"],
+            ["GET", "/items/a", "lists/lists.controller.ts:6"],
+            ["GET", "/items/b", "lists/lists.controller.ts:6"],
+            ["GET", "/lists/:organizationId/projects/:projectId", "lists/lists.controller.ts:10"],
+            ["GET", "/items/:organizationId/projects/:projectId", "lists/lists.controller.ts:10"],
+        ])
+
+    def test_routes_nestjs_global_prefix_with_trailing_comma(self):
+        self.repo.write("prefixed/main.ts", "app.setGlobalPrefix(\n  'api',\n);\n")
+        self.repo.write("prefixed/users.controller.ts", "import { Controller, Get } from '@nestjs/common';\n\n"
+                        "@Controller('users')\nexport class UsersController {\n  @Get()\n  list() {}\n}\n")
+        self.repo.commit()
+        out = os.path.join(self.t, "nest-prefix-comma.json")
+        r = tool("routes.py", self.repo.root, "prefixed", "--out", out)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = json.loads(Path(out).read_text(encoding="utf-8"))
+        self.assertCountEqual(rows, [["GET", "/api/users", "prefixed/users.controller.ts:6"]])
+
     def test_routes_laravel_web_group(self):
         path = "app/Http/routes.php"
         self.repo.write(path, '''<?php
@@ -1406,7 +1511,8 @@ class HostileInput(unittest.TestCase):
 
     def test_tokenizers_stay_linear_on_unclosed_comments_and_strings(self):
         import depthcheck, routes, skim
-        patterns = {"php": routes.PHP_TOKEN, "spring": routes.SPRING_TOKEN, "js": skim.COMMENT_OR_STRING,
+        patterns = {"php": routes.PHP_TOKEN, "spring": routes.SPRING_TOKEN,
+                    "nest": routes.NEST_TOKEN, "js": skim.COMMENT_OR_STRING,
                     "go": skim.GO_TOKEN, "depthcheck": depthcheck.QUOTED}
         # retried from every unclosed start, each of these took seconds here and half an hour a megabyte
         for unit in ("/* ", "'\\", '"\\', "`\\"):
@@ -1436,6 +1542,22 @@ class HostileInput(unittest.TestCase):
             with self.subTest(case=name):
                 start = time.perf_counter()
                 self.assertEqual(list(routes._js_mounts(text)), [])
+                self.assertLess(time.perf_counter() - start, 1)
+
+    def test_nestjs_reader_stays_linear_on_unclosed_calls(self):
+        import routes
+        n = 20000
+        controller = "@Controller('a')\nexport class A {\n"
+        cases = {
+            # read to the end of the file from each call, this took time and memory square to its size
+            "global prefix": (lambda: routes._nest_global_prefix(["app.setGlobalPrefix(\n" * n]), ""),
+            "method": (lambda: routes._collect_nest(controller + "@Get(\n" * n, "a.ts"), []),
+            "controller": (lambda: routes._collect_nest("@Controller({ path: [\n" * n, "a.ts"), []),
+        }
+        for name, (scan, expected) in cases.items():
+            with self.subTest(case=name):
+                start = time.perf_counter()
+                self.assertEqual(scan(), expected)
                 self.assertLess(time.perf_counter() - start, 1)
 
     def test_routes_cite_lines_without_recounting_the_file(self):
