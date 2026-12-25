@@ -372,6 +372,15 @@ For Laravel applications using `routes/web.php`, `routes/api.php` (prefixed with
 `app/Http/routes.php`, `routes.py` reads literal paths on direct `Route` calls inside and outside
 middleware groups. It skips computed paths and prefixed groups.
 
+For Rails, `routes.py` reads `config/routes.rb` and the `config/routes/` files it draws: `root`, `get`,
+`post`, `put`, `patch`, `delete` and `match` with literal paths, and every route of `resources` and
+`resource`, nested and inside `namespace`, `scope`, `member`, `collection` and `shallow`. It follows
+`only:`, `except:`, `param:` and `path:`, and leaves out the form pages of an API-only app. Parameters
+stay as Rails writes them (`:id`, `:post_id`), an update is both `PATCH` and `PUT`, and an optional part
+such as `/top(/:length)` gives two paths. Each route cites its line, so the routes of one `resources`
+call share it. It leaves out `devise_for`, `mount`, `concerns`, loops, computed paths and the routes of
+engines.
+
 To keep a map current, `drift.py` lists the boxes whose cited lines changed since the mapped commit,
 grouped by area, so only those agents run again, and the features they build when the map has a
 Features view. `contracts.py` checks every route a caller uses

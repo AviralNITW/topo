@@ -25,6 +25,11 @@ methods, prefixed by app.setGlobalPrefix when the folder has exactly one such ca
 Next.js paths come from App Router handler files and Pages Router API files, without rewrites or basePath.
 An optional catch-all, [[...rest]], is listed twice: at the path before it and at {rest:path}.
 Laravel's routes/web.php, routes/api.php (prefixed with /api) and app/Http/routes.php supply literal Route calls outside prefixed groups.
+Rails' config/routes.rb gives root, get, post, put, patch, delete and match with literal paths, and the
+routes of resources and resource, nested and inside namespace, scope, member, collection, constraints and
+shallow, with literal only:, except:, param: and path:. The config/routes/ files it draws are read too. An
+optional part, as in /top(/:length), gives a path without it and one with it. devise_for, mount, concerns,
+loops, computed paths and an engine's own routes are left out.
 Paths come out as declared, with the router prefix; tests and vendor/ folders are skipped. Read the
 result: a route registered dynamically will not appear.
 
@@ -37,6 +42,7 @@ none is served for ANY method.
 import argparse
 import ast
 import bisect
+import collections
 import json
 import os
 import re
@@ -1159,6 +1165,377 @@ def _collect_laravel(text, rel, prefix=""):
         yield method.upper(), joined, f"{rel}:{line}"
 
 
+# Strings, regular expressions and comments are one token each, so a route inside any of them is never
+# read. An unclosed one runs to the end of its line or file, so no input makes the scan quadratic.
+RUBY_TOKEN = re.compile(
+    r"""^=begin\b.*?(?:^=end\b[^\n]*|\Z)|\#[^\n]*|\\\n"""
+    r"""|:?"(?:\\.|[^"\\\n])*"?|:?'(?:\\.|[^'\\\n])*'?"""
+    r"""|%[iIwWqQr]?(?:\[(?:\\.|[^]\\])*\]?|\((?:\\.|[^)\\])*\)?|\{(?:\\.|[^{}\\]|\{[^{}]*\}?)*\}?)"""
+    r"""|/(?![\s=])(?:\\.|[^/\\\n])+(?:/[a-z]*)?"""
+    r"""|[A-Za-z_]\w*[?!]?:(?!:)|::|:[A-Za-z_]\w*[?!]?|=>|&&|\|\||\*\*|[A-Za-z_]\w*[?!]?|\w+|\n|[^\s]""", re.S | re.M)
+RUBY_LABEL = re.compile(r"[A-Za-z_]\w*[?!]?:")
+RUBY_NAME = re.compile(r"[A-Za-z_]\w*[?!]?")
+RUBY_CONTINUES = {",", "=>", "&&", "||", "+", ".", "=", "?", "(", "[", "{"}
+RUBY_OPENS = {"if", "unless", "case", "while", "until", "for", "begin", "def", "class", "module"}
+RAILS_VERBS = {"get", "post", "put", "patch", "delete"}
+# blocks that leave the paths inside them as they are
+RAILS_TRANSPARENT = {"constraints", "defaults", "controller", "devise_scope", "as", "authenticate",
+                     "authenticated", "unauthenticated"}
+# ActiveSupport's own rules, the last one that matches first: /people/:person_id/addresses/:address_id
+RAILS_SINGULAR = [(re.compile(rule, re.I), to) for rule, to in (
+    (r"\b(equipment|information|rice|money|species|series|fish|sheep|jeans|police)\Z", r"\1"),
+    (r"(zombie|move|sex)(s|es)\Z", r"\1"), (r"(child)ren\Z", r"\1"), (r"(m)en\Z", r"\1an"), (r"(p)eople\Z", r"\1erson"),
+    (r"(database)s\Z", r"\1"), (r"(quiz)zes\Z", r"\1"), (r"(matr)ices\Z", r"\1ix"), (r"(vert|ind)ices\Z", r"\1ex"),
+    (r"^(ox)en", r"\1"), (r"(alias|status)(es)?\Z", r"\1"), (r"(octop|vir)(us|i)\Z", r"\1us"), (r"^(a)x[ie]s\Z", r"\1xis"),
+    (r"(cris|test)(is|es)\Z", r"\1is"), (r"(shoe)s\Z", r"\1"), (r"(o)es\Z", r"\1"), (r"(bus)(es)?\Z", r"\1"),
+    (r"^(m|l)ice\Z", r"\1ouse"), (r"(x|ch|ss|sh)es\Z", r"\1"), (r"(m)ovies\Z", r"\1ovie"), (r"(s)eries\Z", r"\1eries"),
+    (r"([^aeiouy]|qu)ies\Z", r"\1y"), (r"([lr])ves\Z", r"\1f"), (r"(tive|hive)s\Z", r"\1"), (r"([^f])ves\Z", r"\1fe"),
+    (r"(analy|ba|diagno|parenthe|progno|synop|the)(sis|ses)\Z", r"\1sis"), (r"([ti])a\Z", r"\1um"),
+    (r"(n)ews\Z", r"\1ews"), (r"(ss)\Z", r"\1"), (r"s\Z", ""))]
+
+RailsResource = collections.namedtuple("RailsResource", "path param nested_param single")
+# path: the prefix here; level: the block this is directly in, as Rails names it; resource: the closest one;
+# actions: a scope's own only and except; renamed: path_names changes the words new and edit
+RailsScope = collections.namedtuple("RailsScope", "path level resource actions renamed shallow shallow_path",
+                                    defaults=("/", None, None, None, False, False, "/"))
+
+
+def _rails_join(prefix, path):
+    return "/" + "/".join(p for p in f"{prefix}/{path}".split("/") if p)
+
+
+def _rails_literal(tokens):
+    """A literal string's or symbol's value, else None."""
+    if len(tokens) != 1:
+        return None
+    text = tokens[0]
+    if text[0] == ":" and len(text) > 1 and text != "::":
+        text = text[1:]
+        if text[0] not in "\"'":
+            return text
+    if len(text) < 2 or text[0] not in "\"'" or text[-1] != text[0] or "\\" in text or (text[0] == '"' and "#{" in text):
+        return None
+    return text[1:-1]
+
+
+def _rails_names(tokens):
+    """The names in :a, [:a, "b"] or %i[a b], else None."""
+    if len(tokens) == 1 and re.match(r"%[iIwW]", tokens[0]):
+        return None if "#{" in tokens[0] else tokens[0][3:-1].split()
+    if len(tokens) >= 2 and tokens[0] == "[" and tokens[-1] == "]":
+        names = [_rails_literal([t]) for t in tokens[1:-1] if t not in (",", "\n")]
+    else:
+        names = [_rails_literal(tokens)]
+    return None if None in names else names
+
+
+def _rails_actions(options):
+    """The actions that only: and except: name, each None when it isn't given; None when neither is. Computed
+    ones serve nothing, as nobody can tell which they are."""
+    given = [_rails_names(options[k]) if k in options else None for k in ("only", "except")]
+    if any(k in options and names is None for k, names in zip(("only", "except"), given)):
+        return frozenset(), None
+    only, but = (None if names is None else frozenset(names) for names in given)
+    return None if only is None and but is None else (only, but)
+
+
+def _rails_arguments(tokens):
+    """A call's arguments: (positional ones, options by name), each a list of tokens. Options is None when
+    a splat hides some of them. "path" => "to" is a positional path."""
+    if len(tokens) >= 2 and tokens[0] == "(" and tokens[-1] == ")":
+        tokens = tokens[1:-1]
+    parts, depth = [[]], 0
+    for t in tokens:
+        if t in ("(", "[", "{", "do"):
+            depth += 1
+        elif t in (")", "]", "}", "end"):
+            depth -= 1
+        if t == "," and not depth:
+            parts.append([])
+        elif t != "\n" or depth:
+            parts[-1].append(t)
+    args, options = [], {}
+    for part in filter(None, parts):
+        if part[0] == "**":
+            options = None
+        elif RUBY_LABEL.fullmatch(part[0]):
+            if options is not None:
+                options[part[0][:-1]] = part[1:]
+        elif len(part) > 2 and part[1] == "=>" and part[0][0] == ":":
+            if options is not None:
+                options[part[0][1:]] = part[2:]
+        else:
+            args.append(part[:1] if len(part) > 2 and part[1] == "=>" else part)
+    return args, options
+
+
+def _rails_enter(scope, level):
+    """The scope inside a resource's member, collection, nested or new block; None outside a resource."""
+    r = scope.resource
+    if r is None or (level == "new" and scope.renamed):
+        return None
+    tail = {"collection": r.path, "new": r.path + "/new", "member": r.path if r.single else f"{r.path}/:{r.param}",
+            "nested": r.path if r.single else f"{r.path}/:{r.nested_param}"}[level]
+    prefix = scope.shallow_path if scope.shallow and not r.single and level in ("member", "nested") else scope.path
+    return scope._replace(path=_rails_join(prefix, tail), level=level)
+
+
+def _rails_route(scope, name, symbol, on=None):
+    """The path of get "name" or get :name in a scope, else None."""
+    level = on or {"resources": "nested", "resource": "member"}.get(scope.level)
+    if level:
+        scope = _rails_enter(scope, level)
+    if scope is None:
+        return None
+    if symbol and scope.level in ("member", "collection", "new") and \
+            name in ("index", "create", "new", "show", "update", "destroy"):
+        return scope.path
+    return _rails_join(scope.path, name)
+
+
+def _rails_paths(path):
+    """The paths a route answers at: each optional part, as in /top(/:length), left out and put in. (.:format)
+    is always left out."""
+    paths = [re.sub(r"\(\.:?\w+\)", "", path)]
+    if paths[0].count("(") > 3:
+        return []
+    while "(" in paths[0]:
+        parts = [re.fullmatch(r"(.*?)\(([^()]*)\)(.*)", p, re.S) for p in paths]
+        if None in parts:
+            return []
+        paths = [p for m in parts for p in (m[1] + m[3], m[1] + m[2] + m[3])]
+    return [] if any(")" in p for p in paths) else [_rails_join("", p) for p in paths]
+
+
+def _rails_resources(scopes, single, args, options, api_only):
+    """The routes of resources or resource, as (method, path) pairs, and the scopes inside its block."""
+    names = [_rails_literal(a) for a in args]
+    options = options if options is not None else {"path": []}
+    given = {k: _rails_literal(options[k]) for k in ("path", "param", "as") if k in options}
+    if None in names or None in given.values() or "shallow_path" in options or \
+            options.get("shallow", ["true"]) not in (["true"], ["false"]):
+        return [], []
+    routes, inside = [], []
+    every = ("index", "create", "new", "show", "update", "destroy", "edit")[single:]
+    own = _rails_actions(options)
+    for scope in scopes:
+        only, but = own or scope.actions or (None, None)
+        served = [a for a in every if (only is None or a in only) and a not in (but or ())]
+        if api_only and "only" not in options:   # an API app has no forms, unless a resource asks for them
+            served = [a for a in served if a not in ("new", "edit")]
+        if scope.level in ("resources", "resource"):
+            scope = _rails_enter(scope, "nested")
+        scope = scope._replace(level="resource" if single else "resources",
+                               renamed=scope.renamed or "path_names" in options,
+                               shallow=options["shallow"] == ["true"] if "shallow" in options else scope.shallow)
+        for name in names:
+            param, singular = given.get("param", "id"), given.get("as", name)
+            for rule, to in RAILS_SINGULAR:
+                if rule.search(singular):
+                    singular = rule.sub(to, singular)
+                    break
+            block = scope._replace(resource=RailsResource(given.get("path", name), param, f"{singular}_{param}", single))
+            inside.append(block)
+            collection, member = _rails_enter(block, "collection").path, _rails_enter(block, "member").path
+            for action in served:
+                if action in ("new", "edit"):
+                    if not scope.renamed:
+                        routes.append(("GET", _rails_join(collection if action == "new" else member, action)))
+                elif action == "create":
+                    routes.append(("POST", collection))
+                elif action == "update":
+                    routes += [("PATCH", member), ("PUT", member)]
+                else:
+                    routes.append(("DELETE" if action == "destroy" else "GET", collection if action == "index" else member))
+    return routes, inside
+
+
+def _rails_block(call, scopes, args, options):
+    """The scopes inside the block of a call that isn't resources; [] when its paths can't be known."""
+    if call in RAILS_TRANSPARENT:
+        return scopes
+    if call in ("member", "collection", "new", "nested"):
+        return [s for s in (_rails_enter(s, call) for s in scopes) if s]
+    if call == "shallow":
+        return [s._replace(shallow=True) for s in scopes]
+    if call == "with_options" and options is not None and \
+            not {"path", "only", "except", "param", "on", "via", "as", "shallow", "path_names"} & set(options):
+        return scopes
+    if call not in ("scope", "namespace") or options is None or "shallow_path" in options or \
+            options.get("shallow", ["true"]) not in (["true"], ["false"]):
+        return []
+    if call == "namespace":
+        path = _rails_literal(args[0]) if len(args) == 1 else None
+        if path is None:
+            return []
+    else:
+        names = [_rails_names(a) for a in args]
+        if None in names:
+            return []
+        path = "/".join(n for group in names for n in group)
+    if "path" in options and not (call == "scope" and args):
+        path = "" if options["path"] == ["nil"] else _rails_literal(options["path"])
+        if path is None:
+            return []
+    inside = []
+    for s in scopes:
+        if call == "namespace" and s.level in ("resources", "resource"):
+            s = _rails_enter(s, "nested")
+        s = s._replace(path=_rails_join(s.path, path), renamed=s.renamed or "path_names" in options)
+        if s.level != "nested" or call == "namespace":
+            s = s._replace(shallow_path=_rails_join(s.shallow_path, path))
+        if "shallow" in options:
+            s = s._replace(shallow=options["shallow"] == ["true"])
+        if "only" in options or "except" in options:
+            s = s._replace(actions=_rails_actions(options))
+        inside.append(s)
+    return inside
+
+
+def _rails_statement(words, i, after=False):
+    """Read one statement from words[i]: its tokens without a trailing condition, the index after it, and
+    "do" or "{" when it opens a block. `after` reads past what follows an end, as in `end if x`."""
+    head, open_, prev, trailing = [], [], None, after
+    call = False     # the bracket just closed belongs to the first name: scope(...) {
+    while i < len(words):
+        t = words[i]
+        keyword = prev != "."
+        if not open_:
+            if t == ";" or (t == "\n" and prev not in RUBY_CONTINUES and words[i + 1:i + 2] != ["."]
+                            and not (prev and RUBY_LABEL.fullmatch(prev))):
+                return head, i + 1, None
+            if t == "do" and keyword:
+                return head, i + 1, "do"
+            if t == "{" and (call or prev == "draw" or (len(head) == 1 and RUBY_NAME.fullmatch(prev))):
+                return head, i + 1, "{"
+            if t == "}" or (t == "end" and keyword):
+                return head, i, None
+            if t in ("if", "unless", "while", "until", "rescue") and prev and keyword and prev not in RUBY_CONTINUES:
+                trailing = True
+        if t in ("(", "[", "{") or (t == "do" and keyword) or \
+                (t in RUBY_OPENS and prev in ("\n", ";", "do", "{", "(", "=", ",", "|", "=>")):
+            open_.append(len(head))
+        elif open_ and (t in (")", "]", "}") or (t == "end" and keyword)):
+            call = open_.pop() == 1 and t == ")" and not open_
+        else:
+            call = False
+        if not trailing:
+            head.append(t)
+        prev = t
+        i += 1
+    return head, i, None
+
+
+def _collect_rails(text, rel, scopes=(), api_only=False):
+    """The routes of one Rails routes file, and the files it draws, as (name, scopes) pairs. `scopes` is
+    where a drawn file's routes start; config/routes.rb declares its own in routes.draw."""
+    words, starts = [], []
+    for m in RUBY_TOKEN.finditer(text):
+        if m[0].startswith(("#", "=begin", "\\\n")) or (m[0] == "\n" and words[-1:] == ["\n"]):
+            continue
+        words.append(m[0])
+        starts.append(m.start())
+    line_of = _line_of(text)
+    rows, drawn = [], []
+    scopes, blocks, i = list(scopes), [], 0
+    while i < len(words):
+        word, start = words[i], i
+        if word in ("\n", ";", "else"):
+            i += 1
+            continue
+        if word in ("end", "}"):
+            if blocks:
+                scopes = blocks.pop()
+            i = _rails_statement(words, i + 1, after=True)[1]
+            if words[i - 1] == "do":
+                blocks.append(scopes)
+                scopes = []
+            continue
+        if word in ("elsif", "when", "in", "rescue", "ensure"):
+            i = _rails_statement(words, i + 1, after=True)[1]
+            continue
+        if word in RUBY_OPENS:
+            blocks.append(scopes)
+            if word not in ("if", "unless", "case", "begin"):
+                scopes = []
+            if word != "begin":
+                i = _rails_statement(words, i + 1, after=True)[1]
+            else:
+                i += 1
+            continue
+        head, i, block = _rails_statement(words, i)
+        i = max(i, start + 1)
+        inside = []
+        if head[-3:] == ["routes", ".", "draw"] and block:
+            if not any(w.endswith("Engine") for w in head):   # an engine's paths start where it is mounted
+                inside = [RailsScope()]
+        elif scopes and head and RUBY_NAME.fullmatch(head[0]) and head[1:2] not in (["."], ["="]):
+            call, where = head[0], f"{rel}:{line_of(starts[start])}"
+            args, options = _rails_arguments(head[1:])
+            found = []
+            if call in ("resources", "resource"):
+                found, inside = _rails_resources(scopes, call == "resource", args, options, api_only)
+            elif call == "root":
+                for s in scopes:
+                    s = _rails_enter(s, "collection") if s.level == "resources" else s
+                    found.append(("GET", _rails_route(s, "", False)))
+            elif call in RAILS_VERBS or call == "match":
+                options = options or {}
+                methods, on = [call.upper()], None
+                if call == "match":
+                    methods = [v.upper() for v in _rails_names(options.get("via", [])) or []]
+                    methods = ["ANY" if v == "ALL" else v for v in methods if v == "ALL" or v.lower() in RAILS_VERBS]
+                if "on" in options:
+                    on = _rails_literal(options["on"])
+                    if on not in ("member", "collection", "new"):
+                        args = []
+                for arg in args:
+                    name, symbol = _rails_literal(arg), arg[0][0] == ":"
+                    if symbol and "path" in options:
+                        name, symbol = _rails_literal(options["path"]), False
+                    if name is not None:
+                        found += [(m, _rails_route(s, name, symbol, on)) for s in scopes for m in methods]
+            elif call == "draw" and not block:
+                drawn += [(name, scopes) for name in map(_rails_literal, args) if name]
+            elif block:
+                inside = _rails_block(call, scopes, args, options)
+            rows += [(m, p, where) for m, path in found if path for p in _rails_paths(path)]
+        if block:
+            blocks.append(scopes)
+            # resources :a, :b repeats its block for each: nested far enough, that has no end
+            scopes = inside if len(inside) <= 16 and all(len(s.path) < 1000 for s in inside) else []
+            if words[i:i + 1] == ["|"]:
+                i += 1
+                while i < len(words) and words[i] not in ("|", "\n"):
+                    i += 1
+                i += 1
+    return rows, drawn
+
+
+def _rails_app(checkout, routes_file):
+    """The routes of an app's config/routes.rb and of the config/routes/ files it draws. A file can be drawn
+    for each version of an API; the limit ends files that draw each other."""
+    config = os.path.dirname(routes_file)
+
+    def read(path):
+        with open(path, encoding="utf-8", errors="replace") as stream:
+            return stream.read()
+    settings = os.path.join(config, "application.rb")
+    api_only = os.path.isfile(settings) and not os.path.islink(settings) and \
+        re.search(r"^[ \t]*config\.api_only[ \t]*=[ \t]*true\b", read(settings), re.M) is not None
+    rows, files, reads = [], collections.deque([(routes_file, ())]), collections.Counter()
+    while files:
+        path, scopes = files.popleft()
+        if reads[path] == 4 or not os.path.isfile(path) or os.path.islink(path):
+            continue
+        reads[path] += 1
+        found, drawn = _collect_rails(read(path), os.path.relpath(path, checkout).replace(os.sep, "/"), scopes, api_only)
+        rows += found
+        files += [(os.path.join(config, "routes", *name.split("/")) + ".rb", inside) for name, inside in drawn
+                  if re.fullmatch(r"\w[\w/-]*", name)]
+    return rows
+
+
 def collect(checkout, folder="."):
     """[(METHOD, path, "file:line")] for every route declared under checkout/folder, sorted by path."""
     base = os.path.join(checkout, folder)
@@ -1197,6 +1574,10 @@ def collect(checkout, folder="."):
             prefix = "/api" if tail.endswith("/routes/api.php") else ""
             with open(f, encoding="utf-8", errors="replace") as stream:
                 rows.extend(_collect_laravel(stream.read(), rel, prefix))
+    for f in sorted(walk(base, (".rb",))):
+        app = "/" + os.path.relpath(f, checkout).replace(os.sep, "/")
+        if app.endswith("/config/routes.rb") and "/spec/" not in app:   # a gem's tests keep a whole app there
+            rows.extend(_rails_app(checkout, f))
     scripts = {}
     for f in sorted(walk(base, (".js", ".mjs", ".ts", ".jsx", ".tsx"))):
         rel = os.path.relpath(f, checkout).replace(os.sep, "/")
