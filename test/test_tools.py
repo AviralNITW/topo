@@ -289,6 +289,9 @@ public class WeatherController : ControllerBase
     [HttpPost]
     public IActionResult Edit() => Ok();
 
+    [HttpGet("")]
+    public IActionResult Root() => Ok();
+
     [HttpGet("about")]
     public IActionResult About() => Ok();
 }
@@ -308,8 +311,51 @@ public class EmptyRouteController : Controller
         r = tool("routes.py", self.repo.root, "src", "--out", out)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(Path(out).read_text(encoding="utf-8")), [
-            ["GET", "/about", "src/HomeController.cs:7"],
-            ["GET", "/ping", "src/HomeController.cs:17"],
+            ["GET", "/", "src/HomeController.cs:7"],
+            ["POST", "/", "src/HomeController.cs:17"],
+            ["GET", "/about", "src/HomeController.cs:10"],
+            ["GET", "/ping", "src/HomeController.cs:20"],
+        ])
+
+    def test_routes_aspnet_computed_method_route_skips_action(self):
+        self.repo.write("src/UsersController.cs", '''[Route("api/[controller]")]
+public class UsersController : Controller
+{
+    [HttpGet]
+    [Route(ApiRoutes.Users.GetAll)]
+    public IActionResult GetAll() => Ok();
+
+    [HttpGet]
+    [Route("all")]
+    public IActionResult List() => Ok();
+}
+''')
+        self.repo.commit()
+        out = os.path.join(self.t, "aspnet_computed_method_route.json")
+        r = tool("routes.py", self.repo.root, "src", "--out", out)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(Path(out).read_text(encoding="utf-8")), [
+            ["GET", "/api/users/all", "src/UsersController.cs:10"],
+        ])
+
+    def test_routes_aspnet_tuple_return_cites_action_line(self):
+        self.repo.write("src/ItemsController.cs", '''[Route("api/[controller]")]
+public class ItemsController : Controller
+{
+    [HttpGet]
+    public Task<(int, int)> Get() => Task.FromResult((1, 2));
+
+    [HttpGet("one")]
+    public Task<(int, int)> One() => Task.FromResult((1, 2));
+}
+''')
+        self.repo.commit()
+        out = os.path.join(self.t, "aspnet_tuple.json")
+        r = tool("routes.py", self.repo.root, "src", "--out", out)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(Path(out).read_text(encoding="utf-8")), [
+            ["GET", "/api/items", "src/ItemsController.cs:5"],
+            ["GET", "/api/items/one", "src/ItemsController.cs:8"],
         ])
 
     def test_routes_aspnet_method_route_supplies_missing_http_path(self):
@@ -1728,6 +1774,21 @@ class HostileInput(unittest.TestCase):
             "global prefix": (lambda: routes._nest_global_prefix(["app.setGlobalPrefix(\n" * n]), ""),
             "method": (lambda: routes._collect_nest(controller + "@Get(\n" * n, "a.ts"), []),
             "controller": (lambda: routes._collect_nest("@Controller({ path: [\n" * n, "a.ts"), []),
+        }
+        for name, (scan, expected) in cases.items():
+            with self.subTest(case=name):
+                start = time.perf_counter()
+                self.assertEqual(scan(), expected)
+                self.assertLess(time.perf_counter() - start, 1)
+
+    def test_aspnet_reader_stays_linear_on_unclosed_generics(self):
+        import routes
+        n = 20000
+        cases = {
+            "unbalanced tuples": (lambda: routes._collect_aspnet(
+                '[Route("api")]\nclass C {\n' + 'Task<(int, int)> Get();\n' * n + "}\n", "C.cs"), []),
+            "unclosed generics": (lambda: routes._collect_aspnet(
+                '[Route("api")]\nclass C {\n' + 'Task<(' * n, "C.cs"), []),
         }
         for name, (scan, expected) in cases.items():
             with self.subTest(case=name):

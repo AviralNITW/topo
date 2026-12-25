@@ -26,7 +26,8 @@ Next.js paths come from App Router handler files and Pages Router API files, wit
 Laravel's routes/web.php, routes/api.php (prefixed with /api) and app/Http/routes.php supply literal Route calls outside prefixed groups.
 ASP.NET Core in C# uses literal class [Route("...")] paths and method [HttpGet], [HttpPost], [HttpPut],
 [HttpPatch] and [HttpDelete] paths. The path is the first unnamed argument or Template = ..., and Name
-and Order are ignored; a method [Route] supplies the path when the [Http...] attribute has none.
+and Order are ignored; a method [Route] supplies the path when the [Http...] attribute has none, and a
+computed method [Route] skips the method. An empty template is the root path.
 [controller] and [action] are filled in lower case, with an Async suffix dropped from the action name,
 {id:int} and {id?} are written as {id} and {*rest} as {rest:path}; method paths starting with / or ~/
 replace the class path, computed paths are skipped, a method with no path on itself or its class is
@@ -937,6 +938,7 @@ ASPNET_METHODS = {"HttpGet": "GET", "HttpPost": "POST", "HttpPut": "PUT",
                   "HttpPatch": "PATCH", "HttpDelete": "DELETE"}
 ASPNET_CATCH_ALL = re.compile(r"\{\*{1,2}([A-Za-z_]\w*)\}")
 ASPNET_PARAM = re.compile(r"\{([A-Za-z_]\w*)(?::[^{}]*)?\??\}")
+ASPNET_NO_PATH = object()
 
 
 def _cs_attributes(words, i):
@@ -1044,14 +1046,15 @@ def _aspnet_arguments(tokens):
 
 
 def _aspnet_template(args):
-    """The route template of an ASP.NET attribute, "" when none is given, or None when it is computed.
+    """The route template of an ASP.NET attribute, ASPNET_NO_PATH when no path is given, or None when
+    it is computed. An empty string is the root path, not a missing path.
 
     The first unnamed argument is the path. A named Template argument is the path too; other named
     arguments, such as Name and Order, are ignored.
     """
     if args is None:
-        return ""
-    template = ""
+        return ASPNET_NO_PATH
+    template = ASPNET_NO_PATH
     for part in _aspnet_arguments(args):
         if not part:
             continue
@@ -1060,7 +1063,8 @@ def _aspnet_template(args):
                 literal = _cs_literal(part[2:])
                 if literal is None:
                     return None
-                template = template or literal
+                if template is ASPNET_NO_PATH:
+                    template = literal
             continue
         return _cs_literal(part)
     return template
@@ -1148,9 +1152,9 @@ def _collect_aspnet(text, rel):
                 if attr_name == "Route":
                     route_seen = True
                     literal = _aspnet_template(args)
-                    if literal is not None:
+                    if literal is not None and literal is not ASPNET_NO_PATH:
                         prefixes.append(literal)
-            header = {"name": controller.lower(), "prefixes": prefixes if route_seen else [""]}
+            header = {"name": controller.lower(), "prefixes": prefixes if route_seen else [None]}
             pending = []
             i += 2
             continue
@@ -1158,22 +1162,34 @@ def _collect_aspnet(text, rel):
             back = i - 1
             generics = 0
             while back >= 0:
-                if words[back] == ">":
+                token = words[back]
+                if token in (";", "{", "}"):
+                    back = -1
+                    break
+                if token == ">":
                     generics += 1
-                elif words[back] == "<":
+                elif token == "<":
+                    if not generics:
+                        back = -1
+                        break
                     generics -= 1
-                elif not generics and CS_IDENT.fullmatch(words[back]):
+                elif not generics and CS_IDENT.fullmatch(token):
                     break
                 back -= 1
-            member = words[back].lstrip("@") if back >= 0 else ""
-            line = line_of(raw[back][1]) if back >= 0 else 0
+            if back < 0:
+                i += 1
+                continue
+            member = words[back].lstrip("@")
+            line = line_of(raw[back][1])
             action = member[:-5] if member.endswith("Async") and len(member) > 5 else member
             action = action.lower()
             method_routes = []
+            method_route_seen = False
             for attr_name, args in pending:
                 if attr_name == "Route":
+                    method_route_seen = True
                     literal = _aspnet_template(args)
-                    if literal is not None:
+                    if literal is not None and literal is not ASPNET_NO_PATH:
                         method_routes.append(literal)
             for attr_name, args in pending:
                 method = ASPNET_METHODS.get(attr_name)
@@ -1182,13 +1198,16 @@ def _collect_aspnet(text, rel):
                 template = _aspnet_template(args)
                 if template is None:
                     continue
-                templates = method_routes if not template and method_routes else [template]
+                if template is ASPNET_NO_PATH:
+                    templates = method_routes if method_route_seen else [None]
+                else:
+                    templates = [template]
                 for method_template in templates:
                     for class_template in top["prefixes"]:
-                        if not class_template and not method_template:
+                        if class_template is None and method_template is None:
                             continue
-                        rows.append((method, _aspnet_join(class_template, method_template, top["name"], action),
-                                     f"{rel}:{line}"))
+                        rows.append((method, _aspnet_join(class_template or "", method_template or "",
+                                                           top["name"], action), f"{rel}:{line}"))
             pending = []
             in_member = True
             i += 1

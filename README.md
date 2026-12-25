@@ -354,7 +354,8 @@ paths, keeps variables such as `{id}` and cites the method name. It skips comput
 `routes.py` also reads ASP.NET Core controllers in C#: literal class `[Route]` paths and method
 `[HttpGet]`, `[HttpPost]`, `[HttpPut]`, `[HttpPatch]` and `[HttpDelete]` paths. The path is the
 first unnamed argument or `Template = ...`, so named arguments such as `Name` and `Order` are
-ignored, and a method `[Route]` supplies the path when its `[Http...]` attribute has none.
+ignored, and a method `[Route]` supplies the path when its `[Http...]` attribute has none. A
+computed method `[Route]` skips the method. An empty template is the root path `/`.
 `[controller]` and `[action]` are filled in lower case, with an `Async` ending dropped from the
 action name, method paths starting with `/` or `~/` replace the class path, `{id:int}` and `{id?}`
 are written as `{id}`, and `{*rest}` or `{**rest}` are written as `{rest:path}`. It cites the
