@@ -22,9 +22,12 @@ url() in urlpatterns, following include() prefixes from the URLconfs that no oth
 Spring in Java and Kotlin uses literal class and method mappings and cites the method name.
 Laravel's routes/web.php, routes/api.php (prefixed with /api) and app/Http/routes.php supply literal Route calls outside prefixed groups.
 ASP.NET Core in C# uses literal class [Route("...")] paths and method [HttpGet], [HttpPost], [HttpPut],
-[HttpPatch] and [HttpDelete] paths, with [controller] and [action] filled in lower case, {id:int} and {id?}
-written as {id} and {*rest} as {rest:path}; method paths starting with / or ~/ replace the class path,
-computed paths are skipped, and minimal APIs are not read.
+[HttpPatch] and [HttpDelete] paths. The path is the first unnamed argument or Template = ..., and Name
+and Order are ignored; a method [Route] supplies the path when the [Http...] attribute has none.
+[controller] and [action] are filled in lower case, with an Async suffix dropped from the action name,
+{id:int} and {id?} are written as {id} and {*rest} as {rest:path}; method paths starting with / or ~/
+replace the class path, computed paths are skipped, a method with no path on itself or its class is
+skipped, and minimal APIs are not read.
 Paths come out as declared, with the router prefix; tests and vendor/ folders are skipped. Read the
 result: a route registered dynamically will not appear.
 
@@ -945,14 +948,54 @@ def _cs_literal(tokens):
     """The value of a literal attribute argument, or None when the argument is computed."""
     if not tokens:
         return ""
-    if len(tokens) >= 3 and tokens[0].lower() == "template" and tokens[1] == "=":
-        tokens = tokens[2:]
     if len(tokens) != 1 or not CS_STRING.fullmatch(tokens[0]):
         return None
     raw = tokens[0]
     if raw.startswith("@"):
         return raw[2:-1].replace('""', '"')
     return re.sub(r"\\(.)", r"\1", raw[1:-1])
+
+
+def _aspnet_arguments(tokens):
+    """Split an attribute's argument tokens at commas that are not inside brackets."""
+    parts, current = [], []
+    depth = 0
+    for token in tokens:
+        if token in ("(", "[", "{"):
+            depth += 1
+        elif token in (")", "]", "}"):
+            depth -= 1
+        elif token == "," and depth == 0:
+            parts.append(current)
+            current = []
+            continue
+        current.append(token)
+    if current:
+        parts.append(current)
+    return parts
+
+
+def _aspnet_template(args):
+    """The route template of an ASP.NET attribute, "" when none is given, or None when it is computed.
+
+    The first unnamed argument is the path. A named Template argument is the path too; other named
+    arguments, such as Name and Order, are ignored.
+    """
+    if args is None:
+        return ""
+    template = ""
+    for part in _aspnet_arguments(args):
+        if not part:
+            continue
+        if len(part) >= 2 and re.fullmatch(r"[A-Za-z_]\w*", part[0]) and part[1] == "=":
+            if part[0].lower() == "template":
+                literal = _cs_literal(part[2:])
+                if literal is None:
+                    return None
+                template = template or literal
+            continue
+        return _cs_literal(part)
+    return template
 
 
 def _aspnet_path(template, controller, action):
@@ -1022,15 +1065,21 @@ def _collect_aspnet(text, rel):
             attrs, i = _cs_attributes(words, i)
             pending.extend(attrs)
             continue
-        if word == "class" and isinstance(top, (dict, type(None))):
-            name = words[i + 1] if i + 1 < len(words) else ""
+        if (
+            word == "class"
+            and isinstance(top, (dict, type(None)))
+            and i + 1 < len(words)
+            and CS_IDENT.fullmatch(words[i + 1])
+            and words[i + 1] not in {"where", "new", "class", "struct"}
+        ):
+            name = words[i + 1]
             controller = name[:-10] if name.lower().endswith("controller") else name
             prefixes = []
             route_seen = False
             for attr_name, args in pending:
                 if attr_name == "Route":
                     route_seen = True
-                    literal = _cs_literal(args)
+                    literal = _aspnet_template(args)
                     if literal is not None:
                         prefixes.append(literal)
             header = {"name": controller.lower(), "prefixes": prefixes if route_seen else [""]}
@@ -1050,17 +1099,28 @@ def _collect_aspnet(text, rel):
                 back -= 1
             member = words[back].lstrip("@") if back >= 0 else ""
             line = line_of(raw[back][1]) if back >= 0 else 0
-            action = member.lower()
+            action = member[:-5] if member.endswith("Async") and len(member) > 5 else member
+            action = action.lower()
+            method_routes = []
+            for attr_name, args in pending:
+                if attr_name == "Route":
+                    literal = _aspnet_template(args)
+                    if literal is not None:
+                        method_routes.append(literal)
             for attr_name, args in pending:
                 method = ASPNET_METHODS.get(attr_name)
                 if method is None:
                     continue
-                template = _cs_literal(args)
+                template = _aspnet_template(args)
                 if template is None:
                     continue
-                for class_template in top["prefixes"]:
-                    rows.append((method, _aspnet_join(class_template, template, top["name"], action),
-                                 f"{rel}:{line}"))
+                templates = method_routes if not template and method_routes else [template]
+                for method_template in templates:
+                    for class_template in top["prefixes"]:
+                        if not class_template and not method_template:
+                            continue
+                        rows.append((method, _aspnet_join(class_template, method_template, top["name"], action),
+                                     f"{rel}:{line}"))
             pending = []
             in_member = True
             i += 1

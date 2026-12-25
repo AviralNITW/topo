@@ -344,11 +344,14 @@ as Markdown.
 paths, keeps variables such as `{id}` and cites the method name. It skips computed paths.
 
 `routes.py` also reads ASP.NET Core controllers in C#: literal class `[Route]` paths and method
-`[HttpGet]`, `[HttpPost]`, `[HttpPut]`, `[HttpPatch]` and `[HttpDelete]` paths, with `[controller]`
-and `[action]` filled in lower case, method paths starting with `/` or `~/` replacing the class
-path, `{id:int}` and `{id?}` written as `{id}`, and `{*rest}` or `{**rest}` written as `{rest:path}`.
-It cites the method's line, skips computed paths, and does not read minimal APIs or prefixes added
-when the server starts.
+`[HttpGet]`, `[HttpPost]`, `[HttpPut]`, `[HttpPatch]` and `[HttpDelete]` paths. The path is the
+first unnamed argument or `Template = ...`, so named arguments such as `Name` and `Order` are
+ignored, and a method `[Route]` supplies the path when its `[Http...]` attribute has none.
+`[controller]` and `[action]` are filled in lower case, with an `Async` ending dropped from the
+action name, method paths starting with `/` or `~/` replace the class path, `{id:int}` and `{id?}`
+are written as `{id}`, and `{*rest}` or `{**rest}` are written as `{rest:path}`. It cites the
+method's line, skips computed paths and methods with no path on themselves or their class, and does
+not read minimal APIs or prefixes added when the server starts.
 
 `skim.py` reads Go package comments and documented exported functions, methods and types.
 It follows imports within the same Go module using the nearest `go.mod`, skipping `vendor/`

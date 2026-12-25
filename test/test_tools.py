@@ -255,6 +255,112 @@ public class OrdersController : Controller
             ["GET", "/orders/files/older/{rest:path}/{name}", "src/OrdersController.cs:20"],
         ])
 
+    def test_routes_aspnet_named_arguments_keep_routes(self):
+        self.repo.write("src/WeatherController.cs", '''[ApiController]
+[Route("[controller]")]
+public class WeatherController : ControllerBase
+{
+    [HttpGet(Name = "GetWeatherForecast")]
+    public IActionResult List() => Ok();
+
+    [HttpGet("{id}", Name = "GetUser", Order = 1)]
+    public IActionResult Get(int id) => Ok();
+
+    [HttpPost(BASE + "/computed", Name = "Add")]
+    public IActionResult Add() => Ok();
+
+    [HttpDelete(Order = 2)]
+    public IActionResult Remove() => Ok();
+}
+''')
+        self.repo.commit()
+        out = os.path.join(self.t, "aspnet_named.json")
+        r = tool("routes.py", self.repo.root, "src", "--out", out)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(Path(out).read_text(encoding="utf-8")), [
+            ["DELETE", "/weather", "src/WeatherController.cs:15"],
+            ["GET", "/weather", "src/WeatherController.cs:6"],
+            ["GET", "/weather/{id}", "src/WeatherController.cs:9"],
+        ])
+
+    def test_routes_aspnet_skips_actions_without_route_path(self):
+        self.repo.write("src/HomeController.cs", '''public class HomeController : Controller
+{
+    [HttpPost]
+    public IActionResult Edit() => Ok();
+
+    [HttpGet("about")]
+    public IActionResult About() => Ok();
+}
+
+[Route("")]
+public class EmptyRouteController : Controller
+{
+    [HttpPost]
+    public IActionResult Save() => Ok();
+
+    [HttpGet("ping")]
+    public IActionResult Ping() => Ok();
+}
+''')
+        self.repo.commit()
+        out = os.path.join(self.t, "aspnet_unrouted.json")
+        r = tool("routes.py", self.repo.root, "src", "--out", out)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(Path(out).read_text(encoding="utf-8")), [
+            ["GET", "/about", "src/HomeController.cs:7"],
+            ["GET", "/ping", "src/HomeController.cs:17"],
+        ])
+
+    def test_routes_aspnet_method_route_supplies_missing_http_path(self):
+        self.repo.write("src/UsersController.cs", '''[Route("api/users")]
+public class UsersController : Controller
+{
+    [HttpGet]
+    [Route("list")]
+    public IActionResult List() => Ok();
+
+    [Route("bulk/{id?}")]
+    [HttpPost]
+    public IActionResult Bulk(int id) => Ok();
+
+    [HttpGet("single")]
+    [Route("ignored")]
+    public IActionResult Single() => Ok();
+}
+''')
+        self.repo.commit()
+        out = os.path.join(self.t, "aspnet_method_route.json")
+        r = tool("routes.py", self.repo.root, "src", "--out", out)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(Path(out).read_text(encoding="utf-8")), [
+            ["POST", "/api/users/bulk/{id}", "src/UsersController.cs:10"],
+            ["GET", "/api/users/list", "src/UsersController.cs:6"],
+            ["GET", "/api/users/single", "src/UsersController.cs:14"],
+        ])
+
+    def test_routes_aspnet_async_action_names_and_generic_constraints(self):
+        self.repo.write("src/ItemsController.cs", '''public interface IStore<T> where T : class
+{
+    T Get();
+}
+
+[Route("api/[controller]")]
+public class ItemsController : Controller
+{
+    [HttpGet]
+    [Route("[action]")]
+    public IActionResult ListItemsAsync() => Ok();
+}
+''')
+        self.repo.commit()
+        out = os.path.join(self.t, "aspnet_async.json")
+        r = tool("routes.py", self.repo.root, "src", "--out", out)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(Path(out).read_text(encoding="utf-8")), [
+            ["GET", "/api/items/listitems", "src/ItemsController.cs:11"],
+        ])
+
     def test_routes_laravel_web_group(self):
         path = "app/Http/routes.php"
         self.repo.write(path, '''<?php
