@@ -378,8 +378,9 @@ For Rails, `routes.py` reads `config/routes.rb` and the `config/routes/` files i
 `only:`, `except:`, `param:` and `path:`, and leaves out the form pages of an API-only app. Parameters
 stay as Rails writes them (`:id`, `:post_id`), an update is both `PATCH` and `PUT`, and an optional part
 such as `/top(/:length)` gives two paths. Each route cites its line, so the routes of one `resources`
-call share it. It leaves out `devise_for`, `mount`, `concerns`, loops, computed paths and the routes of
-engines.
+call share it. A `concern` gives its routes to each resource that uses it, and they cite the lines inside
+the `concern` block. It leaves out `devise_for`, `mount`, loops, computed paths, concerns that a gem
+supplies as an object, and the routes of engines.
 
 To keep a map current, `drift.py` lists the boxes whose cited lines changed since the mapped commit,
 grouped by area, so only those agents run again, and the features they build when the map has a

@@ -298,13 +298,11 @@ end
   with_options only: :index do
     resources :unknown_actions
   end
-  concern :likeable do
-    post "like"
-  end
+  concern :searchable, Search::Routes.new
   scope path: PREFIX do
     get "/unknown_prefix"
   end
-  resources :items, only: ACTIONS, concerns: :likeable do
+  resources :items, only: ACTIONS, concerns: [:searchable, :undeclared] do
     get "known", on: :member
   end
   resources :users, only: [:show], path_names: { edit: "change" }
@@ -317,6 +315,35 @@ end
   direct(:home) { "https://example.com" }
   get "/last" """), ["GET /dev", "GET /items/:id/known", "GET /last", "GET /live", "GET /users/:id"])
         self.assertEqual(self.rails('Blog::Engine.routes.draw do\n  get "/posts"\nend\n'), [])
+
+    def test_routes_rails_concerns(self):
+        rows = self.rails("""\
+Rails.application.routes.draw do
+  concern :likeable do
+    post :like, on: :member
+    resources :likes, only: :index
+  end
+  concern(:filterable) { get "filter", on: :collection }
+  concern :everything do |options|
+    concerns :likeable, :filterable
+    get options[:path]
+  end
+  resources :posts, only: [], concerns: :likeable
+  namespace :admin do
+    resources :pages, :notes, only: [], concerns: %i[filterable]
+    resource :site, only: [] do
+      concerns [:everything], path: "x"
+    end
+  end
+  draw :shared
+  resources :songs, only: [], concerns: :shared
+end
+""", ("routes/shared.rb", "concern :shared do\n  get :drawn, on: :collection\nend\n"))
+        self.assertEqual(rows, [
+            ("GET", "/admin/notes/filter", "6"), ("GET", "/admin/pages/filter", "6"),
+            ("GET", "/admin/site/filter", "6"), ("POST", "/admin/site/like", "3"), ("GET", "/admin/site/likes", "4"),
+            ("POST", "/posts/:id/like", "3"), ("GET", "/posts/:post_id/likes", "4"),
+            ("GET", "/songs/drawn", "shop/config/routes/shared.rb:2")])
 
     def test_routes_rails_drawn_files_and_api_only_apps(self):
         routes = """
@@ -1747,12 +1774,18 @@ class HostileInput(unittest.TestCase):
             "ends without a block": "end\n" * n,
             "conditions": "if a\n" * n,
             "optional parts": 'get "' + "(/:a)" * n + '"\n',
+            "concerns that use each other": "concern :a do\nconcerns :a, :b\nend\nconcern :b do\nconcerns :b, :a\nend\n"
+                                            "resources :c, only: [], concerns: :a\n",
+            "a long list of concerns": "concern :a do\nconcerns %i[" + "a " * n + "]\nend\n"
+                                       "resources :c, only: [], concerns: :a\n",
+            "a large concern, used often": "concern :a do\n" + "mount A\n" * n + "end\n"
+                                           + "resources :c, only: [], concerns: :a\n" * n,
             "a long list of actions": "scope only: %i[" + "a " * n + "] do\n" + "resources :b\n" * n,
         }
         for name, text in cases.items():
             with self.subTest(case=name):
                 start = time.perf_counter()
-                self.assertEqual(routes._collect_rails("Rails.application.routes.draw do\n" + text, "r.rb"), ([], []))
+                self.assertEqual(routes._collect_rails("Rails.application.routes.draw do\n" + text, "r.rb"), [])
                 self.assertLess(time.perf_counter() - start, 2)
 
     def test_routes_cite_lines_without_recounting_the_file(self):
@@ -1764,7 +1797,7 @@ class HostileInput(unittest.TestCase):
             "spring": lambda: list(routes._collect_spring(
                 "@RestController\nclass C {\n" + '@GetMapping("/a") void a() {}\n' * n + "}\n", "C.java")),
             "rails": lambda: routes._collect_rails(
-                "Rails.application.routes.draw do\n" + 'get "a"\n' * n + "end\n", "routes.rb")[0],
+                "Rails.application.routes.draw do\n" + 'get "a"\n' * n + "end\n", "routes.rb"),
         }
         for name, scan in cases.items():
             with self.subTest(framework=name):

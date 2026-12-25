@@ -27,9 +27,10 @@ An optional catch-all, [[...rest]], is listed twice: at the path before it and a
 Laravel's routes/web.php, routes/api.php (prefixed with /api) and app/Http/routes.php supply literal Route calls outside prefixed groups.
 Rails' config/routes.rb gives root, get, post, put, patch, delete and match with literal paths, and the
 routes of resources and resource, nested and inside namespace, scope, member, collection, constraints and
-shallow, with literal only:, except:, param: and path:. The config/routes/ files it draws are read too. An
-optional part, as in /top(/:length), gives a path without it and one with it. devise_for, mount, concerns,
-loops, computed paths and an engine's own routes are left out.
+shallow, with literal only:, except:, param: and path:. The config/routes/ files it draws are read too, and
+a concern's routes are listed for each resource that uses it, at the concern's own line. An optional part,
+as in /top(/:length), gives a path without it and one with it. devise_for, mount, loops, computed paths, a
+concern that is a gem's object and an engine's own routes are left out.
 Paths come out as declared, with the router prefix; tests and vendor/ folders are skipped. Read the
 result: a route registered dynamically will not appear.
 
@@ -1426,9 +1427,8 @@ def _rails_statement(words, i, after=False):
     return head, i, None
 
 
-def _collect_rails(text, rel, scopes=(), api_only=False):
-    """The routes of one Rails routes file, and the files it draws, as (name, scopes) pairs. `scopes` is
-    where a drawn file's routes start; config/routes.rb declares its own in routes.draw."""
+def _rails_source(text, rel):
+    """A routes file's tokens, where each starts, and a function from a token's index to its "file:line"."""
     words, starts = [], []
     for m in RUBY_TOKEN.finditer(text):
         if m[0].startswith(("#", "=begin", "\\\n")) or (m[0] == "\n" and words[-1:] == ["\n"]):
@@ -1436,9 +1436,17 @@ def _collect_rails(text, rel, scopes=(), api_only=False):
         words.append(m[0])
         starts.append(m.start())
     line_of = _line_of(text)
-    rows, drawn = [], []
-    scopes, blocks, i = list(scopes), [], 0
-    while i < len(words):
+    return words, starts, lambda i: f"{rel}:{line_of(starts[i])}"
+
+
+def _rails_read(source, start, end, scopes, api_only, concerns):
+    """The routes that tokens start to end of a source declare in these scopes, and what they reuse there:
+    [("draw" or "concerns", name, scopes)]. A concern declared here is added to `concerns`, as its tokens."""
+    words, _, cite = source
+    rows, reused = [], []
+    scopes, blocks, i = list(scopes), [], start
+    opened = {}      # how deep a concern's block is -> (its name, its first token)
+    while i < end:
         word, start = words[i], i
         if word in ("\n", ";", "else"):
             i += 1
@@ -1446,6 +1454,9 @@ def _collect_rails(text, rel, scopes=(), api_only=False):
         if word in ("end", "}"):
             if blocks:
                 scopes = blocks.pop()
+                if len(blocks) in opened:
+                    name, first = opened.pop(len(blocks))
+                    concerns[name] = (source, first, i)
             i = _rails_statement(words, i + 1, after=True)[1]
             if words[i - 1] == "do":
                 blocks.append(scopes)
@@ -1470,11 +1481,12 @@ def _collect_rails(text, rel, scopes=(), api_only=False):
             if not any(w.endswith("Engine") for w in head):   # an engine's paths start where it is mounted
                 inside = [RailsScope()]
         elif scopes and head and RUBY_NAME.fullmatch(head[0]) and head[1:2] not in (["."], ["="]):
-            call, where = head[0], f"{rel}:{line_of(starts[start])}"
+            call, where = head[0], cite(start)
             args, options = _rails_arguments(head[1:])
             found = []
             if call in ("resources", "resource"):
                 found, inside = _rails_resources(scopes, call == "resource", args, options, api_only)
+                reused += [("concerns", name, inside) for name in _rails_names((options or {}).get("concerns", [])) or ()]
             elif call == "root":
                 for s in scopes:
                     s = _rails_enter(s, "collection") if s.level == "resources" else s
@@ -1495,8 +1507,10 @@ def _collect_rails(text, rel, scopes=(), api_only=False):
                         name, symbol = _rails_literal(options["path"]), False
                     if name is not None:
                         found += [(m, _rails_route(s, name, symbol, on)) for s in scopes for m in methods]
-            elif call == "draw" and not block:
-                drawn += [(name, scopes) for name in map(_rails_literal, args) if name]
+            elif call in ("draw", "concerns") and not block:
+                reused += [(call, name, scopes) for a in args for name in _rails_names(a) or ()]
+            elif call == "concern" and block and args and _rails_literal(args[0]):
+                opened[len(blocks)] = (_rails_literal(args[0]), None)
             elif block:
                 inside = _rails_block(call, scopes, args, options)
             rows += [(m, p, where) for m, path in found if path for p in _rails_paths(path)]
@@ -1509,31 +1523,61 @@ def _collect_rails(text, rel, scopes=(), api_only=False):
                 while i < len(words) and words[i] not in ("|", "\n"):
                     i += 1
                 i += 1
-    return rows, drawn
+            if len(blocks) - 1 in opened and opened[len(blocks) - 1][1] is None:
+                opened[len(blocks) - 1] = (opened[len(blocks) - 1][0], i)
+    return rows, reused
+
+
+def _collect_rails(text, rel, api_only=False, drawn=lambda name: None):
+    """The routes of a Rails app's routes file. `drawn` gives the (text, path) of a file it draws, or None.
+    A drawn file or a concern is read again for each place that uses it: once for each version of an API, say."""
+    rows, concerns, sources, uses = [], {}, {}, []
+    files = collections.deque([(_rails_source(text, rel), ())])
+    reads, budget = collections.Counter(), 1000000   # characters of concerns to read, in all
+    while files or uses:
+        if files:
+            source, scopes = files.popleft()
+            found, reused = _rails_read(source, 0, len(source[0]), scopes, api_only, concerns)
+        else:   # once every file is read, as a drawn one can declare the concerns
+            name, scopes = uses.pop()
+            if name not in concerns:
+                continue
+            source, first, last = concerns[name]
+            budget -= source[1][last] - source[1][first] + 20
+            if budget < 0:                # concerns that use each other have no end
+                break
+            found, reused = _rails_read(source, first, last, scopes, api_only, concerns)
+        rows += found
+        for how, name, scopes in reused:
+            if how == "concerns":
+                uses.append((name, scopes))
+            elif reads[name] < 4:         # ends files that draw each other
+                reads[name] += 1
+                if name not in sources:
+                    file = drawn(name)
+                    sources[name] = file and _rails_source(*file)
+                if sources[name]:
+                    files.append((sources[name], scopes))
+    return rows
 
 
 def _rails_app(checkout, routes_file):
-    """The routes of an app's config/routes.rb and of the config/routes/ files it draws. A file can be drawn
-    for each version of an API; the limit ends files that draw each other."""
+    """The routes of an app's config/routes.rb and of the config/routes/ files it draws."""
     config = os.path.dirname(routes_file)
 
     def read(path):
+        if not os.path.isfile(path) or os.path.islink(path):
+            return ""
         with open(path, encoding="utf-8", errors="replace") as stream:
             return stream.read()
-    settings = os.path.join(config, "application.rb")
-    api_only = os.path.isfile(settings) and not os.path.islink(settings) and \
-        re.search(r"^[ \t]*config\.api_only[ \t]*=[ \t]*true\b", read(settings), re.M) is not None
-    rows, files, reads = [], collections.deque([(routes_file, ())]), collections.Counter()
-    while files:
-        path, scopes = files.popleft()
-        if reads[path] == 4 or not os.path.isfile(path) or os.path.islink(path):
-            continue
-        reads[path] += 1
-        found, drawn = _collect_rails(read(path), os.path.relpath(path, checkout).replace(os.sep, "/"), scopes, api_only)
-        rows += found
-        files += [(os.path.join(config, "routes", *name.split("/")) + ".rb", inside) for name, inside in drawn
-                  if re.fullmatch(r"\w[\w/-]*", name)]
-    return rows
+
+    def drawn(name):
+        if re.fullmatch(r"\w[\w/-]*", name):
+            path = os.path.join(config, "routes", *name.split("/")) + ".rb"
+            return read(path), os.path.relpath(path, checkout).replace(os.sep, "/")
+    api_only = re.search(r"^[ \t]*config\.api_only[ \t]*=[ \t]*true\b", read(os.path.join(config, "application.rb")), re.M)
+    return _collect_rails(read(routes_file), os.path.relpath(routes_file, checkout).replace(os.sep, "/"),
+                          api_only is not None, drawn)
 
 
 def collect(checkout, folder="."):
