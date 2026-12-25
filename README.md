@@ -269,7 +269,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0   # the change is read from the history
-      - uses: finwitz/topo@v0.6.0
+      - uses: finwitz/topo@v0.7.0
         with:
           map: .topo
 ```
@@ -371,8 +371,9 @@ paths and decorators inside comments; versioning is not read.
 
 For Next.js, `routes.py` cites exported handlers in `app/` (`route.ts` or `route.js`) and default
 exports in `pages/api/` (`ANY`). It drops route groups such as `(shop)`, reads `[id]` as `{id}` and
-`[...rest]` or `[[...rest]]` as `{rest:path}`. An `app/` folder containing `package.json` is a
-project root, not the router folder. It does not apply `basePath` or rewrites.
+`[...rest]` as `{rest:path}`. `[[...rest]]` also answers at the path before it, so it gives two
+routes: `app/api/[[...rest]]` is `/api` and `/api/{rest:path}`. An `app/` folder containing
+`package.json` is a project root, not the router folder. It does not apply `basePath` or rewrites.
 
 `skim.py` reads Go package comments and documented exported functions, methods and types.
 It follows imports within the same Go module using the nearest `go.mod`, skipping `vendor/`
@@ -381,6 +382,16 @@ and `_test.go` files.
 For Laravel applications using `routes/web.php`, `routes/api.php` (prefixed with `/api`) or
 `app/Http/routes.php`, `routes.py` reads literal paths on direct `Route` calls inside and outside
 middleware groups. It skips computed paths and prefixed groups.
+
+For Rails, `routes.py` reads `config/routes.rb` and the `config/routes/` files it draws: `root`, `get`,
+`post`, `put`, `patch`, `delete` and `match` with literal paths, and every route of `resources` and
+`resource`, nested and inside `namespace`, `scope`, `member`, `collection` and `shallow`. It follows
+`only:`, `except:`, `param:` and `path:`, and leaves out the form pages of an API-only app. Parameters
+stay as Rails writes them (`:id`, `:post_id`), an update is both `PATCH` and `PUT`, and an optional part
+such as `/top(/:length)` gives two paths. Each route cites its line, so the routes of one `resources`
+call share it. A `concern` gives its routes to each resource that uses it, and they cite the lines inside
+the `concern` block. It leaves out `devise_for`, `mount`, loops, computed paths, concerns that a gem
+supplies as an object, and the routes of engines.
 
 To keep a map current, `drift.py` lists the boxes whose cited lines changed since the mapped commit,
 grouped by area, so only those agents run again, and the features they build when the map has a

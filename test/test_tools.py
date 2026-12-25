@@ -407,6 +407,185 @@ public class ItemsController : Controller
             ["GET", "/api/items/listitems", "src/ItemsController.cs:11"],
         ])
 
+    def rails(self, routes, *more):
+        """[(method, path, line)] of an app with this config/routes.rb and these other config files."""
+        with tempfile.TemporaryDirectory() as t:
+            for name, text in (("routes.rb", routes), *more):
+                path = Path(t, "shop", "config", name)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+            out = os.path.join(t, "rails.json")
+            r = tool("routes.py", t, ".", "--out", out)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return [(m, p, loc.replace("shop/config/routes.rb:", "")) for m, p, loc in
+                    json.loads(Path(out).read_text(encoding="utf-8"))]
+
+    def rails_paths(self, body, *more):
+        """The routes of these lines inside routes.draw, as "METHOD /path"."""
+        return [f"{m} {p}" for m, p, _ in self.rails(f"Rails.application.routes.draw do\n{body}\nend\n", *more)]
+
+    def test_routes_rails(self):
+        self.assertEqual(self.rails("""\
+Rails.application.routes.draw do
+  root "home#index"
+  get "/health", to: "health#show"
+  namespace :api do
+    resources :posts, only: [:index, :show] do
+      resources :comments, only: [:create]
+    end
+  end
+  resource :profile, only: [:update]
+end
+"""), [("GET", "/", "2"), ("GET", "/api/posts", "5"), ("GET", "/api/posts/:id", "5"),
+       ("POST", "/api/posts/:post_id/comments", "6"), ("GET", "/health", "3"),
+       ("PATCH", "/profile", "9"), ("PUT", "/profile", "9")])
+
+    def test_routes_rails_resources(self):
+        self.assertEqual(self.rails_paths("resources :people"), [
+            "GET /people", "POST /people", "DELETE /people/:id", "GET /people/:id", "PATCH /people/:id",
+            "PUT /people/:id", "GET /people/:id/edit", "GET /people/new"])
+        self.assertEqual(self.rails_paths("resource :cart"), [
+            "DELETE /cart", "GET /cart", "PATCH /cart", "POST /cart", "PUT /cart", "GET /cart/edit", "GET /cart/new"])
+        self.assertEqual(self.rails_paths("""
+  resources :categories, param: :slug, except: %i[new edit create update destroy] do
+    resources :addresses, :only => :show, path: "places"
+    member do
+      get :preview
+      post "publish" => "categories#publish"
+    end
+    collection { get :search }
+    get :feed, on: :collection
+    get "stats"                      # neither member nor collection: Rails nests it
+    resource :status, only: [:show] do
+      put :reset
+    end
+    namespace(:admin) { get "log" }
+    root to: "categories#home"
+  end
+  resources :photos, :videos, only: [:index] do
+    get "tags", on: :member
+  end"""), [
+            "GET /categories", "GET /categories", "GET /categories/:category_slug/admin/log", "GET /categories/:category_slug/places/:id",
+            "GET /categories/:category_slug/stats", "GET /categories/:category_slug/status",
+            "PUT /categories/:category_slug/status/reset", "GET /categories/:slug", "GET /categories/:slug/preview",
+            "POST /categories/:slug/publish", "GET /categories/feed", "GET /categories/search",
+            "GET /photos", "GET /photos/:id/tags", "GET /videos", "GET /videos/:id/tags"])
+
+    def test_routes_rails_scopes_and_optional_parts(self):
+        self.assertEqual(self.rails_paths("""
+  scope "/v1", module: "v1" do
+    get "a" => "x#a", as: :a
+    scope(path: "deep", only: :index) { resources :items }
+  end
+  namespace :admin, path: "manage", constraints: { host: /admin\\.(a|b)/ } do
+    match "sync", via: %i[get post], to: "sync#run"
+    match "any" => "sync#any", via: :all
+  end
+  scope "(:locale)", locale: /en|nl/ do
+    get "about(.:format)", to: "pages#about"
+  end
+  constraints(lambda do |req|
+    req.host == "x"
+  end) do
+    get "c", to: redirect { |params, req| "/d" }, as: :c
+  end
+  with_options to: "streaming#index" do
+    get "/streaming/(*any)"
+  end
+  authenticated :user do
+    get("/top(/:length)", to: "topics#top") if Rails.env.production?
+  end
+  resources :posts, shallow: true, only: :show do
+    resources :comments, only: [:index, :show]
+  end"""), [
+            "GET /:locale/about", "GET /about", "GET /c", "GET /comments/:id", "ANY /manage/any", "GET /manage/sync",
+            "POST /manage/sync", "GET /posts/:id", "GET /posts/:post_id/comments", "GET /streaming",
+            "GET /streaming/*any", "GET /top", "GET /top/:length", "GET /v1/a", "GET /v1/deep/items"])
+
+    def test_routes_rails_leaves_out_what_it_cannot_tell(self):
+        self.assertEqual(self.rails_paths("""
+  # get "/commented"
+=begin
+  get "/blocked"
+=end
+  devise_for :users
+  mount Sidekiq::Web => "/sidekiq"
+  get PATH, to: "a#b"
+  get "/#{prefix}/x", to: "a#b"
+  %w[one two].each do |page|
+    get page
+    get "/in_a_loop"
+  end
+  with_options only: :index do
+    resources :unknown_actions
+  end
+  concern :searchable, Search::Routes.new
+  scope path: PREFIX do
+    get "/unknown_prefix"
+  end
+  resources :items, only: ACTIONS, concerns: [:searchable, :undeclared] do
+    get "known", on: :member
+  end
+  resources :users, only: [:show], path_names: { edit: "change" }
+  match "no_method" => "a#b"
+  if Rails.env.development?
+    get "/dev"
+  else
+    get "/live"
+  end
+  direct(:home) { "https://example.com" }
+  get "/last" """), ["GET /dev", "GET /items/:id/known", "GET /last", "GET /live", "GET /users/:id"])
+        self.assertEqual(self.rails('Blog::Engine.routes.draw do\n  get "/posts"\nend\n'), [])
+
+    def test_routes_rails_concerns(self):
+        rows = self.rails("""\
+Rails.application.routes.draw do
+  concern :likeable do
+    post :like, on: :member
+    resources :likes, only: :index
+  end
+  concern(:filterable) { get "filter", on: :collection }
+  concern :everything do |options|
+    concerns :likeable, :filterable
+    get options[:path]
+  end
+  resources :posts, only: [], concerns: :likeable
+  namespace :admin do
+    resources :pages, :notes, only: [], concerns: %i[filterable]
+    resource :site, only: [] do
+      concerns [:everything], path: "x"
+    end
+  end
+  draw :shared
+  resources :songs, only: [], concerns: :shared
+end
+""", ("routes/shared.rb", "concern :shared do\n  get :drawn, on: :collection\nend\n"))
+        self.assertEqual(rows, [
+            ("GET", "/admin/notes/filter", "6"), ("GET", "/admin/pages/filter", "6"),
+            ("GET", "/admin/site/filter", "6"), ("POST", "/admin/site/like", "3"), ("GET", "/admin/site/likes", "4"),
+            ("POST", "/posts/:id/like", "3"), ("GET", "/posts/:post_id/likes", "4"),
+            ("GET", "/songs/drawn", "shop/config/routes/shared.rb:2")])
+
+    def test_routes_rails_drawn_files_and_api_only_apps(self):
+        routes = """
+  scope(:v1) { draw :api }
+  namespace :v2 do
+    draw(:api)
+  end
+  draw :missing
+  draw "../../../outside" """
+        # a file that draws itself ends too; line numbers are the drawn file's own
+        api = ("routes/api.rb", "resources :orders, only: :index\nresources :notes, except: %i[create update destroy]\ndraw :api\n")
+        settings = ("application.rb", "module Shop\n  class Application < Rails::Application\n    config.api_only = true\n  end\nend\n")
+        paths = ["GET /v1/notes", "GET /v1/notes/:id", "GET /v1/orders", "GET /v2/notes", "GET /v2/notes/:id", "GET /v2/orders"]
+        forms = [f"GET /{v}/notes/{form}" for v in ("v1", "v2") for form in (":id/edit", "new")]
+        self.assertEqual(self.rails_paths(routes, api, settings), paths)
+        self.assertCountEqual(self.rails_paths(routes, api), paths + forms)
+        self.assertIn(("GET", "/v1/orders", "shop/config/routes/api.rb:1"),
+                      self.rails("Rails.application.routes.draw do\n  scope(:v1) { draw :api }\nend\n", api))
+        # only: names a form page, so even an API app serves it
+        self.assertEqual(self.rails_paths("resources :tokens, only: [:new]", settings), ["GET /tokens/new"])
+
     def test_routes_nestjs_controllers(self):
         users = '''import { Controller, Delete, Get } from '@nestjs/common';
 
@@ -656,8 +835,20 @@ export const DELETE = remove;
         r = tool("routes.py", self.repo.root, ".", "--out", out)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertCountEqual(json.loads(Path(out).read_text(encoding="utf-8")), [
+            ["GET", "/api", "app/api/[[...route]]/route.ts:1"],
             ["GET", "/api/{route:path}", "app/api/[[...route]]/route.ts:1"],
+            ["ANY", "/api/files", "pages/api/files/[[...tail]].ts:1"],
             ["ANY", "/api/files/{tail:path}", "pages/api/files/[[...tail]].ts:1"],
+        ])
+
+    def test_routes_next_optional_catch_all_at_the_root(self):
+        self.repo.write("app/(site)/[[...slug]]/route.ts", "export const GET = read;")
+        out = os.path.join(self.t, "next.json")
+        r = tool("routes.py", self.repo.root, ".", "--out", out)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertCountEqual(json.loads(Path(out).read_text(encoding="utf-8")), [
+            ["GET", "/", "app/(site)/[[...slug]]/route.ts:1"],
+            ["GET", "/{slug:path}", "app/(site)/[[...slug]]/route.ts:1"],
         ])
 
     def test_routes_next_app_named_project(self):
@@ -1467,6 +1658,19 @@ class Contracts(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("all contracts hold", r.stdout)
 
+    def test_a_next_optional_catch_all_serves_its_bare_path(self):
+        self.platform.write("web/app/api/[[...route]]/route.ts", "export const GET = read;")
+        self.platform.write("web/app/docs/[...page]/route.ts", "export const GET = read;")
+        self.platform.commit("a Next.js app")
+        self.shop.write("shop/client.py", "import os, httpx\nB = os.environ['PLATFORM_URL']\nhttpx.get(f'{B}/api')\n"
+                        "httpx.get(f'{B}/api/items/7')\nhttpx.get(f'{B}/docs')\nhttpx.get(f'{B}/docs/intro')\n")
+        self.shop.commit()
+        r, rep = self.run_check([self.caller()], {"repo": self.platform.root, "folder": "web"})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual({c["path"]: c["target"] for c in rep["contracts"][0]["callers"][0]["calls"]}, {
+            "/api": "served", "/api/items/7": "served",
+            "/docs": "missing", "/docs/intro": "served"})   # [...page] needs at least one segment
+
     def test_submodule_pin_is_checked_at_its_commit(self):
         self.shop.write("shop/client.py", "import os, httpx\nB = os.environ['PLATFORM_URL']\nhttpx.post(f'{B}/v1/items/a/hold')\n")
         sh(self.shop.root, "git", "add", "-A")
@@ -1733,10 +1937,10 @@ class HostileInput(unittest.TestCase):
     def test_tokenizers_stay_linear_on_unclosed_comments_and_strings(self):
         import depthcheck, routes, skim
         patterns = {"php": routes.PHP_TOKEN, "spring": routes.SPRING_TOKEN,
-                    "nest": routes.NEST_TOKEN, "js": skim.COMMENT_OR_STRING,
+                    "nest": routes.NEST_TOKEN, "ruby": routes.RUBY_TOKEN, "js": skim.COMMENT_OR_STRING,
                     "go": skim.GO_TOKEN, "depthcheck": depthcheck.QUOTED}
         # retried from every unclosed start, each of these took seconds here and half an hour a megabyte
-        for unit in ("/* ", "'\\", '"\\', "`\\"):
+        for unit in ("/* ", "'\\", '"\\', "`\\", "/\\", "%w[", "%r{", "=begin\n"):
             text = unit * 30000
             for name, pattern in patterns.items():
                 with self.subTest(tokens=name, unit=unit):
@@ -1796,6 +2000,30 @@ class HostileInput(unittest.TestCase):
                 self.assertEqual(scan(), expected)
                 self.assertLess(time.perf_counter() - start, 1)
 
+    def test_rails_reader_stays_linear_on_odd_input(self):
+        import routes
+        n = 20000
+        cases = {
+            "unclosed calls": "get(\n" * n,
+            "unclosed blocks": "namespace :a do\n" * n,
+            "blocks repeated for two names": "resources :a, :b, only: [] do\n" * n,
+            "ends without a block": "end\n" * n,
+            "conditions": "if a\n" * n,
+            "optional parts": 'get "' + "(/:a)" * n + '"\n',
+            "concerns that use each other": "concern :a do\nconcerns :a, :b\nend\nconcern :b do\nconcerns :b, :a\nend\n"
+                                            "resources :c, only: [], concerns: :a\n",
+            "a long list of concerns": "concern :a do\nconcerns %i[" + "a " * n + "]\nend\n"
+                                       "resources :c, only: [], concerns: :a\n",
+            "a large concern, used often": "concern :a do\n" + "mount A\n" * n + "end\n"
+                                           + "resources :c, only: [], concerns: :a\n" * n,
+            "a long list of actions": "scope only: %i[" + "a " * n + "] do\n" + "resources :b\n" * n,
+        }
+        for name, text in cases.items():
+            with self.subTest(case=name):
+                start = time.perf_counter()
+                self.assertEqual(routes._collect_rails("Rails.application.routes.draw do\n" + text, "r.rb"), [])
+                self.assertLess(time.perf_counter() - start, 2)
+
     def test_routes_cite_lines_without_recounting_the_file(self):
         import routes
         # counted from the top for each route, these took seconds; each still cites its own line
@@ -1806,6 +2034,8 @@ class HostileInput(unittest.TestCase):
                 "@RestController\nclass C {\n" + '@GetMapping("/a") void a() {}\n' * n + "}\n", "C.java")),
             "aspnet": lambda: list(routes._collect_aspnet(
                 '[Route("api")]\nclass C {\n' + '[HttpGet("/a")] void a() {}\n' * n + "}\n", "C.cs")),
+            "rails": lambda: routes._collect_rails(
+                "Rails.application.routes.draw do\n" + 'get "a"\n' * n + "end\n", "routes.rb"),
         }
         for name, scan in cases.items():
             with self.subTest(framework=name):
@@ -1815,7 +2045,8 @@ class HostileInput(unittest.TestCase):
                 self.assertEqual(len(rows), n)
                 self.assertEqual((rows[0][2], rows[-1][2]), {"laravel": ("web.php:2", f"web.php:{n + 1}"),
                                                              "spring": ("C.java:3", f"C.java:{n + 2}"),
-                                                             "aspnet": ("C.cs:3", f"C.cs:{n + 2}")}[name])
+                                                             "aspnet": ("C.cs:3", f"C.cs:{n + 2}"),
+                                                             "rails": ("routes.rb:2", f"routes.rb:{n + 1}")}[name])
 
     def test_skim_reads_a_large_file_once(self):
         import skim
