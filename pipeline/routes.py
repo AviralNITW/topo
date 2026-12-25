@@ -20,6 +20,9 @@ register the group's own route. In addition,
 Go test-helper packages, folders ending in "test", are skipped) and Django (path(), re_path() and
 url() in urlpatterns, following include() prefixes from the URLconfs that no other one includes).
 Spring in Java and Kotlin uses literal class and method mappings and cites the method name.
+NestJS in TypeScript reads @Controller classes and their @Get, @Post, @Put, @Patch, @Delete and @All
+methods, prefixed by app.setGlobalPrefix when the folder has exactly one such call.
+Next.js paths come from App Router handler files and Pages Router API files, without rewrites or basePath.
 Laravel's routes/web.php, routes/api.php (prefixed with /api) and app/Http/routes.php supply literal Route calls outside prefixed groups.
 ASP.NET Core in C# uses literal class [Route("...")] paths and method [HttpGet], [HttpPost], [HttpPut],
 [HttpPatch] and [HttpDelete] paths. The path is the first unnamed argument or Template = ..., and Name
@@ -717,11 +720,76 @@ def _js_mounts(text):
             prev_kind = "punct"
 
 
-def _collect_express(checkout, files):
-    texts = {}
-    for f in files:
-        with open(f, encoding="utf-8", errors="replace") as stream:
-            texts[os.path.normpath(f)] = stream.read()
+NEXT_EXPORT = re.compile(
+    r'\bexport\b\s*(?:(?:(?:async\s+)?function|const|let|var)\s+([\w$]+)|(default)\b|(?:const\s*)?\{([^{}]*)\})')
+NEXT_PARAM = re.compile(r'\[\[\.\.\.([^][/\n]+)\]\]|\[(\.\.\.)?([^][/\n]+)\]')
+
+
+def _next_exports(text):
+    """Exported names and their export lines, not examples in comments or strings."""
+    code = list(text)
+    i, prev = 0, "punct"
+    while i < len(text):
+        if text[i].isspace():
+            i += 1
+            continue
+        if text.startswith("//", i):
+            end = text.find("\n", i + 2)
+            end = len(text) if end < 0 else end
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            end = len(text) if end < 0 else end + 2
+        else:
+            end, prev, _ = _js_advance(text, i, prev)
+            if text[i] not in "'\"`/":
+                i = end
+                continue
+        code[i:end] = " " * (end - i)
+        i = end
+    line_of = _line_of(text)
+    for m in NEXT_EXPORT.finditer("".join(code)):
+        line = line_of(m.start())
+        if m[3] is None:
+            yield m[1] or m[2], line
+        else:
+            for spec in m[3].split(","):
+                name = re.fullmatch(r'\s*(?:[\w$]+\s+as\s+)?([\w$]+)\s*', spec)
+                if name:
+                    yield name[1], line
+
+
+def _collect_next(checkout, text, rel):
+    """Next.js paths are relative to the router folder, not the repository root."""
+    parts = rel.split("/")
+    if ".next" in parts or rel.endswith(".d.ts"):
+        return
+    _, pages, tail = ("/" + rel).partition("/pages/api/")
+    if pages:
+        segments = ["api", *os.path.splitext(tail)[0].split("/")]
+        if segments[-1] == "index":
+            segments.pop()
+    elif parts[-1] in ("route.ts", "route.js") and "app" in parts:
+        # A project itself can be named app. The router starts at the first app folder
+        # that is not a package root, even when the URL contains a later app segment.
+        router = next((i for i, part in enumerate(parts[:-1]) if part == "app"
+                       and not os.path.isfile(os.path.join(checkout, *parts[:i + 1], "package.json"))), None)
+        if router is None:
+            return
+        segments = parts[router + 1:-1]
+        if any(s.startswith("_") for s in segments):
+            return
+        segments = [s for s in segments if not (s.startswith("(") and s.endswith(")"))]
+    else:
+        return
+    path = NEXT_PARAM.sub(lambda m: "{%s%s}" % (m[1] or m[3], ":path" if m[1] or m[2] else ""), "/" + "/".join(segments))
+    for name, line in _next_exports(text):
+        if pages and name == "default":
+            yield "ANY", path, f"{rel}:{line}"
+        elif not pages and name in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
+            yield name, path, f"{rel}:{line}"
+
+
+def _collect_express(checkout, texts):
     routers = {f: set(JS_ROUTER.findall(text)) for f, text in texts.items()}
     imports = {}
     for f, text in texts.items():
@@ -1136,6 +1204,201 @@ def _collect_aspnet(text, rel):
     return rows
 
 
+# NestJS declares routes with decorators on a @Controller class. Strings and comments are one token
+# each, so a decorator inside either is never read; an unclosed one runs to the end of its line or file.
+NEST_TOKEN = re.compile(
+    r"//[^\n]*|/\*.*?(?:\*/|\Z)|`(?:\\.|[^`\\])*`?|\"(?:\\.|[^\"\\\n])*\"?|'(?:\\.|[^'\\\n])*'?"
+    r"|@\w+|\w+|[^\s]", re.S)
+NEST_METHODS = {"Get": "GET", "Post": "POST", "Put": "PUT", "Patch": "PATCH", "Delete": "DELETE", "All": "ANY"}
+NEST_LITERAL = re.compile(r"'[^'\\\n]*'|\"[^\"\\\n]*\"|`[^`\\$\n]*`")
+NEST_MODIFIERS = {"public", "private", "protected", "static", "async", "override", "readonly"}
+
+
+def _nest_tokens(text):
+    return [m for m in NEST_TOKEN.finditer(text) if not m[0].startswith(("//", "/*"))]
+
+
+def _nest_literal(token):
+    """The text of a plain string literal, or None when the token is anything else (a template with ${})."""
+    return token[1:-1] if NEST_LITERAL.fullmatch(token) else None
+
+
+def _nest_args(values, i):
+    """The tokens between the parentheses at values[i] and the index after them. None when values[i]
+    is not an opening parenthesis, as in a bare @Injectable: the decorator has no call."""
+    if i >= len(values) or values[i] != "(":
+        return None, i
+    args, depth = [], 0
+    while i < len(values):
+        token = values[i]
+        i += 1
+        if token == "(":
+            depth += 1
+            if depth == 1:
+                continue
+        elif token == ")":
+            depth -= 1
+            if depth == 0:
+                return args, i
+        args.append(token)
+    return args, i
+
+
+def _nest_strip_comma(args):
+    """The arguments without one trailing comma, as Prettier leaves on a path that wraps onto its own line."""
+    return args[:-1] if args and args[-1] == "," else args
+
+
+def _nest_paths(args):
+    """The literal paths of one argument: a string, or a list of strings such as ['/a', '/b'], as a list of
+    paths. [""] with no argument, None when it is computed, empty or not a path."""
+    args = _nest_strip_comma(args)
+    if not args:
+        return [""]
+    if args[0] == "[":
+        depth, close = 0, None
+        for j, token in enumerate(args):
+            if token in ("(", "[", "{"):
+                depth += 1
+            elif token in (")", "]", "}"):
+                depth -= 1
+                if depth == 0:
+                    close = j
+                    break
+        if close != len(args) - 1:
+            return None
+        items, current = [], []
+        depth = 0
+        for token in args[1:close]:
+            if token in ("(", "[", "{"):
+                depth += 1
+            elif token in (")", "]", "}"):
+                depth -= 1
+            if depth == 0 and token == ",":
+                items.append(current)
+                current = []
+            else:
+                current.append(token)
+        if current:
+            items.append(current)
+        paths = [_nest_literal(item[0]) if len(item) == 1 else None for item in items]
+        return paths if paths and None not in paths else None
+    if len(args) == 1 and _nest_literal(args[0]) is not None:
+        return [_nest_literal(args[0])]
+    return None
+
+
+def _nest_path(args):
+    """A route decorator's literal path or paths: None when it is computed or not called."""
+    if args is None:
+        return None
+    return _nest_paths(args)
+
+
+def _nest_controller(args):
+    """A @Controller's path or paths, from @Controller('users'), @Controller(['a', 'b']),
+    @Controller({ path: 'users' }) or @Controller(). None when the path is computed or not a literal."""
+    args = _nest_strip_comma(args)
+    if args and args[0] == "{":
+        depth = 0
+        for j, token in enumerate(args):
+            if token in ("(", "[", "{"):
+                depth += 1
+            elif token in (")", "]", "}"):
+                depth -= 1
+            elif depth == 1 and token == "path":
+                if args[j + 1:j + 2] != [":"]:
+                    return None  # shorthand `path` or a spread: the value is not a literal
+                value = []
+                depth2 = 0
+                for token2 in args[j + 2:]:
+                    if depth2 == 0 and token2 in (",", "}"):
+                        break
+                    if token2 in ("(", "[", "{"):
+                        depth2 += 1
+                    elif token2 in (")", "]", "}"):
+                        depth2 -= 1
+                    value.append(token2)
+                return _nest_paths(value)
+        return [""]
+    return _nest_path(args)
+
+
+def _nest_join(*parts):
+    joined = "/".join(p.strip("/") for p in parts if p.strip("/"))
+    return "/" + joined
+
+
+def _nest_global_prefix(texts):
+    """The path of app.setGlobalPrefix('api') when the folder has exactly one such call with a literal
+    prefix and no options; otherwise ''."""
+    calls = []
+    for text in texts:
+        if "setGlobalPrefix" not in text:
+            continue
+        values = [m[0] for m in _nest_tokens(text)]
+        for i, token in enumerate(values):
+            if token == "setGlobalPrefix" and values[i + 1:i + 2] == ["("]:
+                calls.append(_nest_args(values, i + 1)[0])
+                if len(calls) > 1:
+                    return ""  # two calls already mean no prefix; stop before reading any further
+    if len(calls) == 1:
+        args = _nest_strip_comma(calls[0])
+        if len(args) == 1:
+            return _nest_literal(args[0]) or ""
+    return ""
+
+
+def _collect_nest(text, rel, global_prefix=""):
+    """Routes of NestJS controllers: @Controller on a class, then each method's @Get, @Post, @Put,
+    @Patch, @Delete or @All, cited at the method's line. Other decorators may sit between them."""
+    if "@Controller" not in text:
+        return []
+    tokens = _nest_tokens(text)
+    values = [m[0] for m in tokens]
+    line_of = _line_of(text)
+    rows = []
+    scopes = []        # per open brace: ("class", controller path or None) for a class body, else None
+    controller = None  # the @Controller path, waiting for its class keyword
+    klass = None       # the class body's scope, waiting for its opening brace
+    routes = []        # (method, path) decorators waiting for the method they sit on
+    i = 0
+    while i < len(tokens):
+        token = values[i]
+        if token.startswith("@"):
+            name = token[1:]
+            args, i = _nest_args(values, i + 1)
+            if name == "Controller":
+                controller = _nest_controller(args)
+            elif name in NEST_METHODS:
+                path = _nest_path(args)
+                active = scopes[-1][1] if scopes and scopes[-1] else None
+                if path is not None and active is not None:
+                    routes.extend((NEST_METHODS[name], _nest_join(base, sub)) for base in active for sub in path)
+            continue
+        if token == "class" and (i == 0 or values[i - 1] != "."):
+            klass = ("class", controller)
+            controller = None
+        elif token == "{":
+            scopes.append(klass)
+            klass = None
+            routes = []
+        elif token == "}":
+            if scopes:
+                scopes.pop()
+            routes = []
+        elif token in NEST_MODIFIERS and routes:
+            pass
+        elif routes and re.fullmatch(r"\w+", token) and values[i + 1:i + 2] == ["("]:
+            line = line_of(tokens[i].start())
+            rows.extend((method, _nest_join(global_prefix, path), f"{rel}:{line}") for method, path in routes)
+            routes = []
+        else:
+            routes = []
+        i += 1
+    return rows
+
+
 # Consume strings and comments before looking for calls, so examples inside them are never routes.
 # An unclosed one runs to the end of the file, so no input makes the scan quadratic.
 PHP_TOKEN = re.compile(
@@ -1217,13 +1480,31 @@ def collect(checkout, folder="."):
             prefix = "/api" if tail.endswith("/routes/api.php") else ""
             with open(f, encoding="utf-8", errors="replace") as stream:
                 rows.extend(_collect_laravel(stream.read(), rel, prefix))
-    rows.extend(_collect_express(checkout, sorted(walk(base, (".js", ".mjs", ".ts")))))
+    scripts = {}
+    for f in sorted(walk(base, (".js", ".mjs", ".ts", ".jsx", ".tsx"))):
+        rel = os.path.relpath(f, checkout).replace(os.sep, "/")
+        express = f.endswith((".js", ".mjs", ".ts"))
+        if not express and "/pages/api/" not in "/" + rel:
+            continue
+        with open(f, encoding="utf-8", errors="replace") as stream:
+            text = stream.read()
+        if express:
+            scripts[os.path.normpath(f)] = text
+        rows.extend(_collect_next(checkout, text, rel))
+    rows.extend(_collect_express(checkout, scripts))
     for f in sorted(walk(base, (".java", ".kt"))):
         with open(f, encoding="utf-8", errors="replace") as stream:
             rows.extend(_collect_spring(stream.read(), os.path.relpath(f, checkout).replace(os.sep, "/")))
     for f in sorted(walk(base, (".cs",))):
         with open(f, encoding="utf-8", errors="replace") as stream:
             rows.extend(_collect_aspnet(stream.read(), os.path.relpath(f, checkout).replace(os.sep, "/")))
+    ts_texts = {}
+    for f in sorted(walk(base, (".ts",))):
+        with open(f, encoding="utf-8", errors="replace") as stream:
+            ts_texts[f] = stream.read()
+    global_prefix = _nest_global_prefix(ts_texts.values())
+    for f, text in ts_texts.items():
+        rows.extend(_collect_nest(text, os.path.relpath(f, checkout).replace(os.sep, "/"), global_prefix))
     go_func_rows = {}
     go_mounts = []
     for f in sorted(walk(base, (".go",))):

@@ -39,7 +39,7 @@ sys.path.insert(0, HERE)   # -I leaves the script's folder off the path
 import changes  # noqa: E402
 
 TOPO = os.path.dirname(HERE)
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 SOURCES = ("topo.config.json", "skeleton.json", "flows.json", "features.json")
 
 INSTRUCTIONS = """Topo maps are zoomable maps of software systems read from their code: applications, subsystems,
@@ -694,7 +694,8 @@ TOOLS = [
       "include_children": {"type": "boolean", "description": "Count connections from the boxes inside it too (default true)"},
       "limit": {"type": "integer"}, **MAP}, ["id"]),
     ("topo_changes", tool_changes, "What a code change touches on the map and what depends on that, read from git with no "
-     "agent: the boxes whose cited lines changed (and symbols removed or renamed), the boxes that depend on them, the "
+     "agent: the boxes whose cited lines changed (and symbols removed or renamed), the boxes that depend on them "
+     "(same_file lists those that only use a changed file, not by a name that changed), the "
      "connections between applications that could break, the connections whose evidence changed, the features and flows "
      "involved, and new files the map doesn't show. Without arguments: the work in progress, so the current branch since "
      "it left the default branch plus uncommitted and new files. Use it before a commit or a pull request, or to review "

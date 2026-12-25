@@ -3213,6 +3213,8 @@ function renderChanges() {
       list(rows.slice(0, 200).map(([n, x]) => { const via = byId.get(x.through);
         return chgRow(n, esc(n.name), '', [`${esc(x.label || x.kind || 'uses')} ${esc(via ? via.name : x.through)}${x.hop > 1 ? ` · ${x.hop} away` : ''}`]); }))}${
       rows.length > 200 ? `<p class="about">and ${fmt(rows.length - 200)} more</p>` : ''}</details>`).join(''));
+  if (C.same_file) h += fold('Only use the same file', C.same_file.length, list(C.same_file.map(x => { const n = byId.get(x.id), via = byId.get(x.through);
+    return chgRow(n, esc(x.name || x.id), '', [`${esc(x.label || x.kind || 'uses')} ${esc(via ? via.name : x.through)}`]); })));
   const ends = (x, sub) => { const n = byId.get(x.from.id); return chgRow(n, `${esc(x.from.name || x.from.id)} → ${esc(x.to.name || x.to.id)}`, '', sub); };
   if (C.crosses_apps) h += fold('Between applications', C.crosses_apps.length, list(C.crosses_apps.map(x => ends(x, [`${esc(x.from.app)} → ${esc(x.to.app)}: ${esc(x.label || x.kind)}`, x.evidence && esc(x.evidence)]))));
   if (C.connections_to_check) h += fold('Connections to check', C.connections_to_check.length, '<p class="about" style="margin-bottom:6px">The line that shows each of these is in the change.</p>' +

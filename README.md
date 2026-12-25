@@ -221,7 +221,14 @@ MCP client (Cursor, Gemini CLI and others) starts it with this in its MCP settin
 mapping tokens. It names the boxes whose cited lines changed, the symbols removed or renamed and the files that
 still use them, everything that depends on those boxes, the connections between applications on the way, the
 connections whose evidence changed, and the features and flows involved. It also lists the new files the
-map doesn't show yet. Without Claude Code or Codex, run it yourself:
+map doesn't show yet.
+
+An edit to comments or blank lines counts as no change. In a big shared file, what counts as depending on the
+change is what uses a function or type that changed; the rest is listed apart, as using the same file. Topo reads
+that from the text of the code, in the languages it knows best (Python, JavaScript, TypeScript, Go, Java, Kotlin,
+C#, Swift, Rust, PHP, Ruby, C and C++), and where it can't tell, everything that uses the file counts.
+
+Without Claude Code or Codex, run it yourself:
 
 ```bash
 python3 -I pipeline/changes.py ~/topo-maps/<name> --base main --folder <your checkout> --page
@@ -244,7 +251,7 @@ caller the map missed is missing here too; only for a removed or renamed symbol 
 The same summary can be a comment on each pull request: how many boxes it touches and how many depend on them,
 old names still in use, a small chart of the parts it reaches, the changed boxes in a table, and the features,
 flows and tests involved. It is one comment, updated on every push, and a pull request that touches nothing on the
-map gets none. It needs no agent, model or API key.
+map, or changes only comments, gets none. It needs no agent, model or API key.
 
 Commit the map to the repository it describes (its `topo.config.json`, `skeleton.json` and `parts/`, and
 `flows.json` and `features.json` if it has them), in `.topo/` for example, and add `.github/workflows/topo.yml`:
@@ -262,16 +269,17 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0   # the change is read from the history
-      - uses: finwitz/topo@v0.5.0
+      - uses: finwitz/topo@v0.6.0
         with:
           map: .topo
 ```
 
 The page with the change drawn on it is attached to the run and linked from the comment, for people signed in to
-GitHub who can see the repository; `page: "false"` leaves it out. The map and the comments are as public as the
-repository they are in. A pull request from a fork gets no comment, because GitHub gives its workflow a token that
-can only read: the same text is in the run's summary. Anywhere else, `changes.py --comment FILE` writes the comment
-as Markdown.
+GitHub who can see the repository. Each page takes a few megabytes of the account's storage for 14 days
+(`page-days: "30"` changes that, `page: "false"` leaves pages out); when one can't be attached, the comment goes
+out without the link. The map and the comments are as public as the repository they are in. A pull request from a
+fork gets no comment, because GitHub gives its workflow a token that can only read: the same text is in the run's
+summary. Anywhere else, `changes.py --comment FILE` writes the comment as Markdown.
 
 ## What the map does
 
@@ -352,6 +360,18 @@ action name, method paths starting with `/` or `~/` replace the class path, `{id
 are written as `{id}`, and `{*rest}` or `{**rest}` are written as `{rest:path}`. It cites the
 method's line, skips computed paths and methods with no path on themselves or their class, and does
 not read minimal APIs or prefixes added when the server starts.
+
+`routes.py` reads NestJS controllers in `.ts` files. It combines the `@Controller` path, given as a
+string, a list of strings or `{ path }`, with the path of each method's `@Get`, `@Post`, `@Put`,
+`@Patch`, `@Delete` or `@All` (as `ANY`), keeps variables such as `:id` and cites the method's line.
+A list of paths gives a route for each path. It adds `app.setGlobalPrefix('api')` to every path only
+when the folder has exactly one such call with a literal prefix and no options. It skips computed
+paths and decorators inside comments; versioning is not read.
+
+For Next.js, `routes.py` cites exported handlers in `app/` (`route.ts` or `route.js`) and default
+exports in `pages/api/` (`ANY`). It drops route groups such as `(shop)`, reads `[id]` as `{id}` and
+`[...rest]` or `[[...rest]]` as `{rest:path}`. An `app/` folder containing `package.json` is a
+project root, not the router folder. It does not apply `basePath` or rewrites.
 
 `skim.py` reads Go package comments and documented exported functions, methods and types.
 It follows imports within the same Go module using the nearest `go.mod`, skipping `vendor/`
@@ -434,7 +454,7 @@ viewer/topo.template.html    the viewer; map data is injected at build time
 viewer/shell.html            the shell every Topo page shares: theme, top bar and view switch
 pipeline/SCHEMA.md           the slice format mapping agents write
 pipeline/*.py                init, apk (decompiles an Android app package and lists its components), checkout, routes, brief, validate, build, refs, symcheck, depthcheck, finish,
-                             analyze, stack_report, drift, changes (what a code change touches), pr_comment (the same as a pull request comment), contracts, skim, anonymize, generalize, leakscan,
+                             analyze, stack_report, drift, changes and edits (what a code change touches), pr_comment (the same as a pull request comment), contracts, skim, anonymize, generalize, leakscan,
                              settings, depths (depths.json: overview, standard, deep), features (the
                              Features view), mcp_server (the map server for coding agents), unity
                              (which scripts each Unity scene and prefab holds), tokens (a run's token
